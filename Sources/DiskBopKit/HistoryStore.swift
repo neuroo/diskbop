@@ -227,3 +227,27 @@ enum HistoryStore {
         return total
     }
 }
+
+/// Writes to a disk's change log, one at a time.
+///
+/// Two ways of writing that file share it: an append seeks to the end and adds
+/// what just happened, and a trim replaces the whole thing atomically. Both
+/// were started as detached tasks, one per refresh, with nothing keeping them
+/// in order — so on a disk being written to, an append could land inside a
+/// rewrite and take records with it.
+///
+/// One actor for every disk rather than one each. These writes are kilobytes
+/// and seconds apart; the ordering is the point, not the parallelism.
+actor HistoryWriter {
+
+    static let shared = HistoryWriter()
+
+    func append(
+        _ changes: [FileChange],
+        to log: ChangeLog,
+        trimmed: Bool,
+        for identity: VolumeIdentity
+    ) {
+        HistoryStore.append(changes, to: log, trimmed: trimmed, for: identity)
+    }
+}

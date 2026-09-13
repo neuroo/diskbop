@@ -133,10 +133,7 @@ struct StorageSettings: View {
     }
 
     private func forget(_ entry: Entry) {
-        if let index = AppSupport.indexFile(for: entry.identity.rawValue) {
-            try? FileManager.default.removeItem(at: index)
-        }
-        HistoryStore.forget(entry.identity)
+        StoredState.forget(entry.identity)
         if let disk = model.disks.first(where: { $0.identity == entry.identity }) {
             disk.capacityLog = CapacityLog()
             disk.weatherTracker = WeatherTracker()

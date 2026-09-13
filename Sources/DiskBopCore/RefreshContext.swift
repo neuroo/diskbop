@@ -63,6 +63,31 @@ extension InventoryRefresh {
             return counted?.insert(fileID).inserted == false
         }
 
+        /// Other names for one set of hard-linked bytes, built the first time
+        /// a carrier is removed and not before — which on almost every disk is
+        /// never.
+        private var namesByFile: [UInt64: [Int32]]?
+
+        /// A name that still exists for `fileID` and is not carrying its bytes.
+        func survivingName(for fileID: UInt64, in inventory: Inventory) -> Int? {
+            if namesByFile == nil { namesByFile = Self.namesByFile(in: inventory) }
+            guard let names = namesByFile?[fileID] else { return nil }
+            return names.map(Int.init).first { node in
+                let flags = inventory.flags(of: node)
+                return flags.contains(.duplicateLink) && !flags.contains(.removed)
+            }
+        }
+
+        /// Every hard-linked entry, by the bytes it points at.
+        private static func namesByFile(in inventory: Inventory) -> [UInt64: [Int32]] {
+            var names: [UInt64: [Int32]] = [:]
+            let wanted = Inventory.Flags.hardLinked.rawValue
+            for node in 0..<inventory.count where inventory.flags[node] & wanted != 0 {
+                names[inventory.fileID[node], default: []].append(Int32(node))
+            }
+            return names
+        }
+
         /// The names currently carrying the allocation for shared bytes.
         private static func namesCarryingStorage(in inventory: Inventory) -> Set<UInt64> {
             let wanted = Inventory.Flags.hardLinked.rawValue

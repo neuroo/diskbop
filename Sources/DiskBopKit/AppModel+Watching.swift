@@ -312,8 +312,12 @@ extension AppModel {
         guard !disk.volume.isEncrypted else { return }
         let log = disk.changeLog
         let identity = disk.identity
+        // Through the writer, so two refreshes close together cannot have an
+        // append land inside a rewrite.
         Task.detached(priority: .background) {
-            HistoryStore.append(changes, to: log, trimmed: trimmed, for: identity)
+            await HistoryWriter.shared.append(
+                changes, to: log, trimmed: trimmed, for: identity
+            )
         }
     }
 

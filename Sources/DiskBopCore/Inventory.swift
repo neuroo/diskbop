@@ -438,8 +438,15 @@ public struct Inventory: Sendable {
         }
         // Keyed by file id, so compaction cannot invalidate it — but the rows
         // of files that are gone are dropped with them.
-        let surviving = Set(result.fileID)
-        result.cloneIDs = cloneIDs.filter { surviving.contains($0.key) }
+        //
+        // Only when there is a table to filter. Almost no disk has clones at
+        // all, and building a set of every file id on a million-entry index to
+        // filter an empty dictionary is eight megabytes and a hash of every
+        // entry, for nothing.
+        if !cloneIDs.isEmpty {
+            let surviving = Set(result.fileID)
+            result.cloneIDs = cloneIDs.filter { surviving.contains($0.key) }
+        }
         return result
     }
 

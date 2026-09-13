@@ -18,39 +18,18 @@ import DiskBopFixtures
 struct AppModelTests {
 
     /// Settings and indexes go to a scratch home, never the real one.
-    init() {
-        let scratch = FileManager.default.temporaryDirectory
-            .appending(path: "diskbop-model-tests", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        setenv("CFFIXED_USER_HOME", scratch.path(percentEncoded: false), 1)
-    }
+    init() { ModelFixtures.useScratchHome() }
 
     private func volume(_ name: String, at url: URL?, encrypted: Bool = false) -> DiscoveredVolume {
-        DiscoveredVolume(
-            identity: VolumeIdentity(uuid: name),
-            url: url,
-            name: name,
-            connection: .external,
-            mediaKind: .solidState,
-            format: "APFS",
-            isReadOnly: false,
-            isEncrypted: encrypted,
-            isRoot: false
-        )
+        ModelFixtures.volume(name, at: url, encrypted: encrypted)
     }
 
     private func mountedDisk(at root: URL, name: String = "Audit") -> Disk {
-        let disk = Disk(volume: volume(name, at: root))
-        disk.accessURL = root
-        disk.isWatching = true
-        return disk
+        ModelFixtures.mountedDisk(at: root, name: name)
     }
 
-    /// Adopts the disk *and* opens it, which is the state every one of these
-    /// is about: the model only queries the disk that is on screen.
     private func showing(_ disk: Disk, in model: AppModel) {
-        model.adopt([disk])
-        model.select(.disk(disk.identity))
+        ModelFixtures.showing(disk, in: model)
     }
 
     // MARK: - Who owns the work

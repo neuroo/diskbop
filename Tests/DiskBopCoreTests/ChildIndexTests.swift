@@ -62,7 +62,7 @@ struct ChildIndexTests {
         // as a rebuild would leave it; the new one is at the end of the other.
         #expect(Self.firstDisagreement(between: try #require(children), and: inventory) == nil)
         let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(RefreshTests.Shape(inventory) == RefreshTests.Shape(rescanned))
+        #expect(RefreshCheck.Shape(inventory) == RefreshCheck.Shape(rescanned))
     }
 
     @Test("several refreshes in a row leave the map as good as a rebuild")
@@ -93,7 +93,7 @@ struct ChildIndexTests {
         }
 
         let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(RefreshTests.Shape(inventory) == RefreshTests.Shape(rescanned))
+        #expect(RefreshCheck.Shape(inventory) == RefreshCheck.Shape(rescanned))
     }
 
     @Test("a folder that has just arrived can be found by path")
@@ -145,7 +145,7 @@ struct ChildIndexTests {
         #expect(children == nil)
 
         let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(RefreshTests.Shape(inventory) == RefreshTests.Shape(rescanned))
+        #expect(RefreshCheck.Shape(inventory) == RefreshCheck.Shape(rescanned))
     }
 
     @Test("a map patched past the point of being worth carrying asks to be rebuilt")
@@ -196,7 +196,7 @@ struct ChildIndexTests {
         // moved, and the refresh would have matched the arriving file against
         // whatever now stands where the map says its neighbours were.
         let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(RefreshTests.Shape(inventory) == RefreshTests.Shape(rescanned))
+        #expect(RefreshCheck.Shape(inventory) == RefreshCheck.Shape(rescanned))
         #expect(Self.firstDisagreement(between: try #require(stale), and: inventory) == nil)
     }
 

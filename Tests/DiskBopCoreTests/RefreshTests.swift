@@ -20,71 +20,9 @@ import DiskBopFixtures
 @Suite("Refresh")
 struct RefreshTests {
 
-    /// Everything still present, keyed by path, plus the totals. Tombstones
-    /// are excluded: they are how the index remembers a hole, not content.
-    struct Shape: Equatable {
-        var entries: [String: String] = [:]
-        var totalAllocated: Int64 = 0
-        var totalLogical: Int64 = 0
-        var liveCount = 0
-
-        init(_ inventory: Inventory) {
-            for node in 1..<max(inventory.count, 1) {
-                guard !inventory.flags(of: node).contains(.removed) else { continue }
-                entries[ScannerTests.relativePath(inventory, node)] = [
-                    "\(inventory.logicalSize[node])",
-                    "\(inventory.allocatedSize[node])",
-                    "\(inventory.modified[node])",
-                    "\(inventory.flags[node])",
-                    "\(inventory.descendants[node])",
-                    "\(inventory.fileID[node])",
-                ].joined(separator: "/")
-                liveCount += 1
-            }
-            totalAllocated = inventory.totalAllocated
-            totalLogical = inventory.totalLogical
-        }
-    }
-
-    /// Scans, applies `change`, refreshes the named directories, and requires
-    /// the result to be identical to a full rescan.
-    private func check(
-        _ name: String,
-        build: (inout FixtureTree) throws -> Void,
-        change: (inout FixtureTree) throws -> Void,
-        dirty: [String],
-        expecting outcome: (RefreshOutcome) -> Void = { _ in }
-    ) throws {
-        var fixture = try FixtureTree(name: name)
-        defer { fixture.remove() }
-        try build(&fixture)
-
-        var inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        try change(&fixture)
-
-        let paths = dirty.map { relative in
-            relative.isEmpty
-                ? fixture.root.path(percentEncoded: false)
-                : fixture.root.appending(path: relative).path(percentEncoded: false)
-        }
-        var children: ChildIndex? = ChildIndex(inventory)
-        let result = InventoryRefresh.apply(
-            dirtyPaths: paths, to: &inventory, children: &children
-        )
-        outcome(result)
-
-        let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(Shape(inventory) == Shape(rescanned))
-        #expect(
-            ChildIndexTests.firstDisagreement(
-                between: try #require(children), and: inventory
-            ) == nil
-        )
-    }
-
     @Test("a new file appears with the right size, and its folders grow")
     func newFile() throws {
-        try check(
+        try RefreshCheck.check(
             "refresh-add",
             build: { try $0.grow(directories: 4, filesPerDirectory: 3, bytes: 2048) },
             change: { try $0.file("branch-0/leaf-0/new-arrival.mov", bytes: 900_000) },
@@ -100,7 +38,7 @@ struct RefreshTests {
 
     @Test("a deleted file goes, and its folders shrink by exactly what it held")
     func deletedFile() throws {
-        try check(
+        try RefreshCheck.check(
             "refresh-delete",
             build: {
                 try $0.grow(directories: 4, filesPerDirectory: 3, bytes: 2048)
@@ -118,7 +56,7 @@ struct RefreshTests {
 
     @Test("a file that grew is carried up to every folder above it")
     func resizedFile() throws {
-        try check(
+        try RefreshCheck.check(
             "refresh-resize",
             build: { try $0.file("deep/deeper/deepest/growing.dat", bytes: 4096) },
             change: { try $0.file("deep/deeper/deepest/growing.dat", bytes: 4_000_000) },
@@ -129,7 +67,7 @@ struct RefreshTests {
 
     @Test("a whole new folder is scanned and spliced in")
     func newFolder() throws {
-        try check(
+        try RefreshCheck.check(
             "refresh-new-folder",
             build: { try $0.file("existing/file.bin", bytes: 1024) },
             change: { fixture in
@@ -144,7 +82,7 @@ struct RefreshTests {
 
     @Test("a deleted folder takes its whole subtree with it")
     func deletedFolder() throws {
-        try check(
+        try RefreshCheck.check(
             "refresh-delete-folder",
             build: {
                 try $0.grow(directories: 8, filesPerDirectory: 5, bytes: 1000)
@@ -161,7 +99,7 @@ struct RefreshTests {
 
     @Test("a name reused for different bytes becomes a different file")
     func replacedFile() throws {
-        try check(
+        try RefreshCheck.check(
             "refresh-replace",
             build: { try $0.file("folder/same-name.bin", bytes: 1024) },
             change: { fixture in
@@ -209,12 +147,12 @@ struct RefreshTests {
         try fixture.grow(directories: 6, filesPerDirectory: 6, bytes: 3000)
 
         var inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        let before = Shape(inventory)
+        let before = RefreshCheck.Shape(inventory)
         let outcome = InventoryRefresh.apply(
             dirtyPaths: [fixture.root.path(percentEncoded: false)], to: &inventory
         )
         #expect(outcome.isEmpty)
-        #expect(Shape(inventory) == before)
+        #expect(RefreshCheck.Shape(inventory) == before)
     }
 
     @Test("compaction drops the tombstones and keeps everything else")
@@ -234,10 +172,10 @@ struct RefreshTests {
         let compacted = inventory.compacted()
         #expect(compacted.removedCount == 0)
         #expect(compacted.count == inventory.count - 3)
-        #expect(Shape(compacted) == Shape(inventory))
+        #expect(RefreshCheck.Shape(compacted) == RefreshCheck.Shape(inventory))
 
         let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(Shape(compacted) == Shape(rescanned))
+        #expect(RefreshCheck.Shape(compacted) == RefreshCheck.Shape(rescanned))
     }
 
     @Test("a change inside a folder is not lost because its parent was named too")
@@ -246,7 +184,7 @@ struct RefreshTests {
         // Skipping the child on the grounds that the parent covers it is
         // wrong: re-reading a parent lists the parent's own entries and learns
         // nothing about what changed inside a child that already existed.
-        try check(
+        try RefreshCheck.check(
             "refresh-ancestor",
             build: { fixture in
                 try fixture.file("a/b/file.bin", bytes: 4096)
@@ -260,7 +198,7 @@ struct RefreshTests {
 
     @Test("three levels of change, all named at once")
     func everyNamedLevelIsRead() throws {
-        try check(
+        try RefreshCheck.check(
             "refresh-levels",
             build: { fixture in
                 try fixture.file("one/file.bin", bytes: 1024)
@@ -274,37 +212,6 @@ struct RefreshTests {
             },
             dirty: ["one", "one/two", "one/two/three"],
             expecting: { #expect($0.changed == 3) }
-        )
-    }
-
-    @Test("a second name for shared bytes stays a second name across refreshes")
-    func hardLinksStayDeduplicated() throws {
-        var fixture = try FixtureTree(name: "refresh-links")
-        defer { fixture.remove() }
-        try fixture.file("links/original.bin", bytes: 400_000)
-        try fixture.hardLink("links/second-name.bin", to: "links/original.bin")
-
-        var inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        let before = Shape(inventory)
-        let dirty = [fixture.root.appending(path: "links").path(percentEncoded: false)]
-
-        // Nothing changed on disk, so nothing may change in the index. Re-read,
-        // the duplicate reports the file's real size, and adopting it would
-        // count the same storage twice — every single refresh.
-        let outcome = InventoryRefresh.apply(dirtyPaths: dirty, to: &inventory)
-        #expect(outcome.isEmpty)
-        #expect(Shape(inventory) == before)
-        #expect(inventory.totalAllocated == fixture.allocatedBytes())
-    }
-
-    @Test("a hard link that arrives during a refresh is counted once")
-    func arrivingHardLinkIsDeduplicated() throws {
-        try check(
-            "refresh-new-link",
-            build: { try $0.file("links/original.bin", bytes: 400_000) },
-            change: { try $0.hardLink("links/second-name.bin", to: "links/original.bin") },
-            dirty: ["links"],
-            expecting: { #expect($0.added == 1) }
         )
     }
 
@@ -331,7 +238,7 @@ struct RefreshTests {
         #expect(inventory.flags(of: 0).contains(.incompleteSubtree))
 
         let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(Shape(inventory) == Shape(rescanned))
+        #expect(RefreshCheck.Shape(inventory) == RefreshCheck.Shape(rescanned))
     }
 
     @Test("a folder replaced by a file of the same name becomes that file")
@@ -351,7 +258,43 @@ struct RefreshTests {
         _ = InventoryRefresh.apply(dirtyPaths: dirty, to: &inventory)
 
         let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        #expect(Shape(inventory) == Shape(rescanned))
+        #expect(RefreshCheck.Shape(inventory) == RefreshCheck.Shape(rescanned))
         #expect(inventory.totalAllocated == fixture.allocatedBytes())
+    }
+
+    /// is what keeps folder totals truthful. When the carrier is the one that
+    /// goes, the bytes are still on the disk and nothing counts them — so the
+    /// disk read as smaller than it was until its next full scan.
+    @Test("deleting the name that carried shared bytes hands them to a survivor")
+    func removingTheCarrierPromotesASurvivor() throws {
+        var fixture = try FixtureTree(name: "refresh-carrier")
+        defer { fixture.remove() }
+        try fixture.file("original.bin", bytes: 400_000)
+        try fixture.hardLink("keep/second-name.bin", to: "original.bin")
+
+        var inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        let before = inventory.totalAllocated
+        #expect(before > 0)
+
+        try FileManager.default.removeItem(at: fixture.root.appending(path: "original.bin"))
+        _ = InventoryRefresh.apply(
+            dirtyPaths: [fixture.root.path(percentEncoded: false)], to: &inventory
+        )
+
+        // The bytes are still on the disk, so the index still counts them —
+        // once, under the name that is left.
+        #expect(inventory.totalAllocated == before)
+        let survivor = try #require(
+            (1..<inventory.count).first {
+                inventory.name(of: $0) == "second-name.bin"
+                    && !inventory.flags(of: $0).contains(.removed)
+            }
+        )
+        #expect(inventory.allocatedSize[survivor] > 0)
+        #expect(!inventory.flags(of: survivor).contains(.duplicateLink))
+
+        // And it matches what a fresh scan of the same tree says.
+        let rescanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        #expect(inventory.totalAllocated == rescanned.totalAllocated)
     }
 }

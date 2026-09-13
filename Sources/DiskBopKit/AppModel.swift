@@ -117,6 +117,13 @@ final class AppModel {
     /// Chosen for the Trash and waiting to be confirmed. Empty unless a
     /// confirmation is actually on screen.
     private(set) var pendingTrash: [ReviewSelection.Item] = []
+    /// Which disk they were chosen on.
+    ///
+    /// A confirmation used to outlive the disk it belonged to: ask on one
+    /// disk, switch to another, confirm — and the right files moved while the
+    /// *other* disk's index absorbed the removal and wrote the change records.
+    /// Two indexes wrong from one click.
+    private(set) var pendingTrashDisk: VolumeIdentity?
     private(set) var isTrashing = false
 
     /// Captured from a view, because opening a SwiftUI window needs an
@@ -158,10 +165,7 @@ final class AppModel {
 
     /// Removes a disk from DiskBop entirely. Nothing on the disk changes.
     func forget(_ disk: Disk) {
-        if let index = AppSupport.indexFile(for: disk.identity.rawValue) {
-            try? FileManager.default.removeItem(at: index)
-        }
-        HistoryStore.forget(disk.identity)
+        StoredState.forget(disk.identity)
         disks.removeAll { $0.identity == disk.identity }
         if route == .disk(disk.identity) { route = .drawer }
         saveRecords()
@@ -286,6 +290,7 @@ final class AppModel {
         guard !items.isEmpty else { return }
         if settings.confirmsBeforeTrash {
             pendingTrash = items
+            pendingTrashDisk = disk.identity
         } else {
             Task { await moveToTrash(items) }
         }
@@ -293,13 +298,18 @@ final class AppModel {
 
     func confirmPendingTrash() {
         let items = pendingTrash
-        pendingTrash = []
-        guard !items.isEmpty else { return }
+        let owner = pendingTrashDisk
+        cancelPendingTrash()
+        // The disk moved out from under the question. Nothing happens, which
+        // is the only safe answer: the files belong to one disk and the
+        // bookkeeping would land on another.
+        guard !items.isEmpty, owner == selectedDisk?.identity else { return }
         Task { await moveToTrash(items) }
     }
 
     func cancelPendingTrash() {
         pendingTrash = []
+        pendingTrashDisk = nil
     }
 
     /// The one place anything actually moves.
@@ -409,6 +419,8 @@ final class AppModel {
 
     func select(_ route: Route) {
         guard route != self.route else { return }
+        // A question about one disk's files has no meaning on another's.
+        cancelPendingTrash()
         self.route = route
         query.scope = 0
         query.sort = settings.defaultSort

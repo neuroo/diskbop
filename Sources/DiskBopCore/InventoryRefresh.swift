@@ -385,12 +385,21 @@ public enum InventoryRefresh {
         var gone = 0
         var logical: Int64 = 0
         var allocated: Int64 = 0
+        // Names that were carrying the storage for bytes something else still
+        // points at. Collected here and settled after the walk, because the
+        // heir may be inside this same subtree and therefore about to go too.
+        var orphanedBytes: [(fileID: UInt64, allocated: Int64)] = []
         while let current = stack.popLast() {
             let index = Int(current)
-            guard !inventory.flags(of: index).contains(.removed) else { continue }
+            let flags = inventory.flags(of: index)
+            guard !flags.contains(.removed) else { continue }
             if !inventory.isDirectory(index) {
                 logical += inventory.logicalSize[index]
                 allocated += inventory.allocatedSize[index]
+                if flags.contains(.hardLinked), !flags.contains(.duplicateLink),
+                   inventory.allocatedSize[index] > 0 {
+                    orphanedBytes.append((inventory.fileID[index], inventory.allocatedSize[index]))
+                }
             }
             context.note(.removed, at: index, in: inventory)
             inventory.logicalSize[index] = 0
@@ -405,7 +414,34 @@ public enum InventoryRefresh {
             in: &inventory,
             context: context
         )
+        for orphan in orphanedBytes {
+            adopt(orphan.allocated, of: orphan.fileID, in: &inventory, context: context)
+        }
         return gone
+    }
+
+    /// Hands a hard link's storage to a surviving name for it.
+    ///
+    /// One name carries the bytes and the rest carry zero, which keeps folder
+    /// totals truthful — right up until the carrier is the one that goes. Then
+    /// the bytes are still on the disk and nothing in the index is counting
+    /// them, and the disk reads as smaller than it is until the next full
+    /// scan. The surviving name becomes the carrier.
+    private static func adopt(
+        _ bytes: Int64,
+        of fileID: UInt64,
+        in inventory: inout Inventory,
+        context: Context
+    ) {
+        guard let heir = context.survivingName(for: fileID, in: inventory) else { return }
+        inventory.allocatedSize[heir] = bytes
+        inventory.flags[heir] &= ~Inventory.Flags.duplicateLink.rawValue
+        carry(
+            Delta(allocated: bytes),
+            from: Int(inventory.parent[heir]),
+            in: &inventory,
+            context: context
+        )
     }
 
     private struct Delta {

@@ -53,7 +53,7 @@ extension ScreenshotTests {
             ),
         ]
         disk.duplicates = report
-        disk.duplicatesOfIndex = inventory.count
+        disk.duplicatesOfIndex = inventory.generation
 
         try renderBoth(
             MainWindow(model: model),

@@ -90,6 +90,7 @@ extension AppModel {
             // Dropped rather than rebuilt, exactly as a refresh does: walking
             // down is only needed by somebody actually looking at this disk.
             disk.childIndex = nil
+            leaveSiftIfRenumbered(disk)
             disk.twins = nil
             disk.filesUpdatedAt = agent.entry(for: disk.identity)?.indexWrittenAt ?? Date()
             if let capacity = agent.entry(for: disk.identity)?.capacity { disk.capacity = capacity }

@@ -102,7 +102,14 @@ final class Disk: Identifiable {
     var duplicatesTakenAt: Date?
     /// The index the report was made from, so a changed index can say the
     /// report is out of date instead of quietly being wrong.
-    var duplicatesOfIndex = 0
+    /// Which index the duplicates report was made from.
+    ///
+    /// The generation, not the entry count: two states of an index can have
+    /// the same number of entries — one file added and one removed, or a
+    /// rescan of a tree nobody touched — and a report is a list of node
+    /// numbers. Shown as current against different numbering, "Keep this one"
+    /// would choose somebody else's files for the Trash.
+    var duplicatesOfIndex: UInt64 = 0
     /// What macOS already recorded about this disk's photos and videos.
     /// Never written to disk for an encrypted one.
     var mediaTable = MediaTable()

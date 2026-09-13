@@ -95,7 +95,7 @@ extension AppModel {
 
         disk.duplicates = report
         disk.duplicatesTakenAt = Date()
-        disk.duplicatesOfIndex = inventory.count
+        disk.duplicatesOfIndex = inventory.generation
     }
 
     func stopFindingDuplicates() {
@@ -122,6 +122,6 @@ extension AppModel {
     func duplicatesAreStale(on disk: Disk) -> Bool {
         guard let report = disk.duplicates, !report.isEmpty else { return false }
         guard let inventory = disk.inventory else { return true }
-        return disk.duplicatesOfIndex != inventory.count
+        return disk.duplicatesOfIndex != inventory.generation
     }
 }

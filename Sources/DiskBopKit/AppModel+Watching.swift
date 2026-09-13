@@ -176,6 +176,7 @@ extension AppModel {
         // renumbered the index, and then nothing short of a rebuild is true.
         disk.inventory = refreshed.inventory
         disk.childIndex = refreshed.children
+        leaveSiftIfRenumbered(disk)
         if !outcome.isEmpty {
             disk.twins = nil
             disk.filesUpdatedAt = Date()
@@ -417,6 +418,7 @@ extension AppModel {
             // promising the scan would "stop and say so".
             disk.stoppedAtEntryLimit = result.reachedEntryLimit
             disk.inventory = result.inventory
+            leaveSiftIfRenumbered(disk)
             closeTheGap(for: disk)
             disk.childIndex = await ScanService.childIndex(of: result.inventory)
             disk.twins = nil

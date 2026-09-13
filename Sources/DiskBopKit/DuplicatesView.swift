@@ -79,7 +79,10 @@ struct DuplicatesView: View {
                 : "\(work.files.formatted()) files are the same size as another"
         }
         guard !report.isEmpty else { return "No two files here are the same file" }
-        return "\(ByteText.short(report.recoverable)) in files you already have twice"
+        // "Twice" is wrong the moment a group has three copies in it, and
+        // groups of three are the ordinary case for an installer somebody
+        // downloaded more than once.
+        return "\(ByteText.short(report.recoverable)) in files you have more than once"
     }
 
     /// What it will read, or what it read. Said in both directions, because

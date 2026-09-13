@@ -136,6 +136,13 @@ extension AppModel {
 struct SiftState {
     var nodes: [Int32] = []
     var index = 0
+    /// Which index these node numbers belong to.
+    ///
+    /// Sift is a list of node numbers and nothing else, and it was only ever
+    /// cleared by pressing Done — so a rescan finishing underneath it left it
+    /// pointing at whatever happened to be at those numbers afterwards, and a
+    /// compaction that shrank the index left it pointing past the end.
+    var generation: UInt64 = 0
     var isOffloading = false
     /// The stacks among those items, so Sift can offer the rest of a burst.
     var stacks: [MediaGrouping.Stack] = []
@@ -204,16 +211,30 @@ extension AppModel {
     /// Not for a disk map or a disk that is not here: there is nothing to
     /// preview, and a screen of grey rectangles is not a feature.
     func sift(_ nodes: [Int32], on disk: Disk, stacks: [MediaGrouping.Stack] = []) {
-        guard !nodes.isEmpty, disk.inventory != nil else { return }
+        guard !nodes.isEmpty, let inventory = disk.inventory else { return }
         guard !disk.isMap, disk.volume.isMounted else { return }
         sift.nodes = nodes
         sift.index = 0
         sift.stacks = stacks
+        sift.generation = inventory.generation
     }
 
     /// Whether Sift can be opened at all on this disk.
     func canSift(_ disk: Disk) -> Bool {
         !disk.isMap && disk.volume.isMounted && disk.inventory != nil
+    }
+
+    /// Leaves Sift if the index it was looking at has been renumbered.
+    ///
+    /// Called wherever an inventory is replaced wholesale. Re-finding each
+    /// item by path would be the kinder answer and is not worth it: Sift is a
+    /// pass through a handful of photos somebody is in the middle of, and the
+    /// honest thing after the disk was rescanned under them is to stop rather
+    /// than to carry on showing something else.
+    func leaveSiftIfRenumbered(_ disk: Disk) {
+        guard !sift.nodes.isEmpty, selectedDisk === disk else { return }
+        guard sift.generation != disk.inventory?.generation else { return }
+        leaveSift()
     }
 
     func leaveSift() {

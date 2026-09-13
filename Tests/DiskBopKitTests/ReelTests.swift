@@ -223,11 +223,42 @@ struct DuplicateAppTests {
         var report = Duplicates.Report()
         report.groups = [Duplicates.Group(nodes: [1, 2], bytes: 100, sharingStorage: [])]
         disk.duplicates = report
-        disk.duplicatesOfIndex = inventory.count
+        disk.duplicatesOfIndex = inventory.generation
         #expect(!model.duplicatesAreStale(on: disk))
 
-        // The disk was read again and something changed.
-        disk.duplicatesOfIndex = inventory.count - 1
+        // The disk was read again. This used to compare entry counts, and two
+        // states of an index share those all the time — a file added and one
+        // removed, or a rescan of a tree nobody touched. A report is a list of
+        // node numbers, so shown as current against different numbering
+        // "Keep this one" would choose somebody else's files.
+        let rescanned = try #require(Inventory.empty(root: inventory.root) as Inventory?)
+        #expect(rescanned.generation != inventory.generation)
+        disk.duplicatesOfIndex = rescanned.generation
         #expect(model.duplicatesAreStale(on: disk))
+    }
+
+    /// Sift is a list of node numbers and nothing else, and it was cleared
+    /// only by pressing Done. A rescan finishing underneath somebody left it
+    /// pointing at whatever happened to be at those numbers afterwards — and
+    /// at a compacted index, past the end of it.
+    @MainActor
+    @Test("Sift does not outlive the numbering it was opened on")
+    func siftLeavesWhenTheIndexIsRenumbered() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+
+        let nodes = Array((1..<min(inventory.count, 5)).map(Int32.init))
+        model.sift(nodes, on: disk)
+        #expect(!model.sift.nodes.isEmpty)
+
+        // Still the same index: nothing happens.
+        model.leaveSiftIfRenumbered(disk)
+        #expect(!model.sift.nodes.isEmpty)
+
+        // The disk was read again, so every node number moved.
+        disk.inventory = Inventory.empty(root: inventory.root)
+        model.leaveSiftIfRenumbered(disk)
+        #expect(model.sift.nodes.isEmpty)
     }
 }

@@ -692,6 +692,14 @@ Say so rather than implying otherwise:
   Media tab and Sift do show previews — macOS generates them, they are held in
   memory, they are never written down, and they are never asked for a file that
   lives only in iCloud, because that would download it.
+
+  **That last clause was true of thumbnails and not of ⌘Y.** `Thumbnails.request`
+  has taken `isCloudOnly` since it was written; `QuickLookPanel.toggle` took a
+  path and asked no questions, so the keyboard was a way straight past the
+  promise — the app whose job is to free space would have downloaded a four
+  gigabyte video to show a picture of it. Both callers now have to say, rather
+  than remember, and `ThumbnailPolicyTests` covers the panel as well as the
+  thumbnails. Anything else that ever previews a file gets the same parameter.
 - **Comparing pictures by their pixels.** Duplicates compares *bytes*, which is
   a different question with a definite answer: two files are the same file or
   they are not. Two photographs of the same moment, saved at different sizes,

@@ -280,7 +280,10 @@ struct MediaGrid: View {
     /// The system panel, which is what ⌘Y means everywhere else on the Mac.
     private func quickLookFocused() {
         guard let focused, !disk.isMap else { return }
-        QuickLookPanel.shared.toggle(inventory.path(of: Int(focused)))
+        QuickLookPanel.shared.toggle(
+            inventory.path(of: Int(focused)),
+            isCloudOnly: inventory.flags(of: Int(focused)).contains(.dataless)
+        )
     }
 }
 

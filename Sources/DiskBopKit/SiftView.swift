@@ -58,7 +58,12 @@ struct SiftView: View {
         .onKeyPress(KeyEquivalent("k")) { markLookedAt(); return .handled }
         .onKeyPress(KeyEquivalent("y"), phases: .down) { press in
             guard press.modifiers.contains(.command) else { return .ignored }
-            if let node { QuickLookPanel.shared.toggle(inventory.path(of: Int(node))) }
+            if let node {
+                QuickLookPanel.shared.toggle(
+                    inventory.path(of: Int(node)),
+                    isCloudOnly: inventory.flags(of: Int(node)).contains(.dataless)
+                )
+            }
             return .handled
         }
         .onDisappear { QuickLookPanel.shared.close() }

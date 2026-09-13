@@ -7,6 +7,7 @@
 //  whose cards have least to say — and where the arrow keys go.
 //
 
+import Foundation
 import Testing
 @testable import DiskBopCore
 @testable import DiskBopKit
@@ -157,5 +158,23 @@ struct DiskCardTests {
         // Narrower than one card is still one card, never none.
         #expect(CardLayout.columns(across: 200) == 1)
         #expect(CardLayout.columns(across: 0) == 1)
+    }
+
+    /// A scan that stopped at the limit is a real index of part of a disk, and
+    /// the one thing somebody must be able to find out is that it stopped —
+    /// said in the number they would recognise from the setting they would
+    /// have to change. The app used to throw the whole result away and show an
+    /// empty window with no error at all.
+    @Test("a scan that stopped at the limit says so, in the number and the place")
+    func stoppingAtTheLimitIsSaid() throws {
+        let root = URL(filePath: "/Volumes/Enormous")
+        let disk = ModelFixtures.mountedDisk(at: root, name: "Enormous")
+        disk.inventory = Inventory.empty(root: root)
+        #expect(disk.scopeNote == nil || disk.scopeNote?.contains("stopped at") == false)
+
+        disk.stoppedAtEntryLimit = true
+        let note = try #require(disk.scopeNote)
+        #expect(note.contains("stopped at"))
+        #expect(note.contains("Settings"))
     }
 }

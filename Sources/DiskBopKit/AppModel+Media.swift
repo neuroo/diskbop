@@ -273,13 +273,13 @@ extension AppModel {
             uniquingKeysWith: { first, _ in first }
         )
         let lanes = HeaderReader.parallelism(for: disk.volume.mediaKind)
-        let box = StopBox()
+        let box = ScanToken()
         readStop = box
 
         let outcome = await HeaderReader.read(
             wanted,
             parallelism: lanes,
-            isCancelled: { box.isStopped },
+            isCancelled: { box.isCancelled },
             onProgress: { done in Task { @MainActor in onProgress(done) } }
         )
         var table = disk.mediaTable
@@ -290,25 +290,6 @@ extension AppModel {
     }
 
     func stopReadingDates() {
-        readStop?.stop()
-    }
-}
-
-/// A flag two tasks can see. The reader runs off the main actor and the Stop
-/// button is on it, so the one thing they share is this.
-final class StopBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stopped = false
-
-    var isStopped: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopped
-    }
-
-    func stop() {
-        lock.lock()
-        stopped = true
-        lock.unlock()
+        readStop?.cancel()
     }
 }

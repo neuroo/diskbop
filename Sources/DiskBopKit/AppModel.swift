@@ -94,14 +94,21 @@ final class AppModel {
     /// What an offload is doing, and what it did.
     var offloadRun: OffloadRun?
     var offloadOutcome: OffloadOutcome?
-    var offloadStop = false
+    /// What makes the Stop button stop something.
+    ///
+    /// A token rather than a `Bool`, because the copy runs off the main actor
+    /// and this is on it — the flag was only ever read *between* files, so
+    /// Stop did nothing at all until the file in progress had finished. On a
+    /// forty-gigabyte video over USB that is minutes of a button that looks
+    /// broken.
+    @ObservationIgnored var offloadToken: ScanToken?
     var isReadingDates = false
     /// The flag the header reader watches, so Stop reaches a task that is off
     /// the main actor.
-    var readStop: StopBox?
+    var readStop: ScanToken?
     /// The flag the duplicate scan watches, so Stop reaches a task that is off
     /// the main actor.
-    var duplicateStop: StopBox?
+    var duplicateStop: ScanToken?
     /// The row the keyboard is on. Separate from the review selection: moving
     /// through a list is not choosing anything.
     var focusedNode: Int32?

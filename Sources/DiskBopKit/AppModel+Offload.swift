@@ -108,7 +108,8 @@ extension AppModel {
             bytesTotal: total,
             destinationName: destination.volume.name
         )
-        offloadStop = false
+        let token = ScanToken()
+        offloadToken = token
 
         var outcome = OffloadOutcome(
             destination: target.path(percentEncoded: false),
@@ -139,7 +140,7 @@ extension AppModel {
     }
 
     func stopOffload() {
-        offloadStop = true
+        offloadToken?.cancel()
     }
 
     /// Remembers where things were put on a disk, as a security-scoped
@@ -170,8 +171,9 @@ extension AppModel {
     ) async -> OffloadOutcome {
         var outcome = outcome
         var done: Int64 = 0
+        let token = offloadToken ?? ScanToken()
         for (index, item) in items.enumerated() {
-            if offloadStop {
+            if token.isCancelled {
                 outcome.wasStopped = true
                 break
             }
@@ -184,7 +186,10 @@ extension AppModel {
                 Offload.move(
                     item,
                     into: target,
-                    isCancelled: { false },
+                    // The one that was in progress stops too, and takes its
+                    // part file with it. `Offload.move` has always known how
+                    // to do this; nothing ever told it to.
+                    isCancelled: { token.isCancelled },
                     // The bar moves inside a big file, not once per file: a
                     // forty-gigabyte event is four bars otherwise.
                     onProgress: { chunk in
@@ -214,6 +219,12 @@ extension AppModel {
                 outcome.moved += 1
                 outcome.bytes += item.bytes
             case .failed(let reason):
+                // Somebody pressing Stop is not a file that failed. It was
+                // left where it was, which is what stopping means.
+                guard !token.isCancelled else {
+                    outcome.wasStopped = true
+                    return outcome
+                }
                 outcome.failures.append(OffloadOutcome.Failure(
                     name: (item.path as NSString).lastPathComponent,
                     reason: reason

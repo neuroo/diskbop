@@ -127,6 +127,13 @@ public struct ScanOptions: Sendable {
 /// Cancellation that a blocking read can see. Checked between buffers, so a
 /// cancel is acknowledged promptly while a read already inside the kernel
 /// still has to come back on its own.
+/// A flag one piece of work can watch while another decides to stop it.
+///
+/// Used by every long thing in DiskBop: a scan, a refresh, reading dates out
+/// of files, hashing for duplicates, and copying to another disk. There was a
+/// second class of exactly this shape in the app called `StopBox`, which is
+/// two spellings of one idea in the place where getting it wrong means a
+/// button that does not work.
 public final class ScanToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false

@@ -67,7 +67,7 @@ extension AppModel {
         let cloudOnly = Set(candidates.map(\.node).filter {
             inventory.flags(of: Int($0)).contains(.dataless)
         })
-        let stop = StopBox()
+        let stop = ScanToken()
         duplicateStop = stop
         disk.duplicateProgress = DuplicateScan.Progress(
             stage: .sampling,
@@ -85,7 +85,7 @@ extension AppModel {
             DuplicateScan.run(
                 candidates,
                 isCloudOnly: { cloudOnly.contains($0) },
-                isCancelled: { stop.isStopped },
+                isCancelled: { stop.isCancelled },
                 onProgress: { progress in
                     Task { @MainActor in disk?.duplicateProgress = progress }
                 }
@@ -99,7 +99,7 @@ extension AppModel {
     }
 
     func stopFindingDuplicates() {
-        duplicateStop?.stop()
+        duplicateStop?.cancel()
     }
 
     /// Adds every member of a group except one to the review list.

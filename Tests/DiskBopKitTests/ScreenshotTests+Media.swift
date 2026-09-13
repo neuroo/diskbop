@@ -8,7 +8,6 @@
 //  somebody decides about it.
 //
 
-import AppKit
 import SwiftUI
 import Testing
 @testable import DiskBopCore

@@ -326,4 +326,105 @@ struct OffloadJournalTests {
         let note = try #require(AppSupport.operationFile(for: identity.rawValue))
         #expect(!FileManager.default.fileExists(atPath: note.path(percentEncoded: false)))
     }
+
+    /// Stop has to stop the file being copied, not the one after it.
+    ///
+    /// `Offload.move` has always known how to abandon a copy mid-file, remove
+    /// the part file and leave the original alone. The app passed it
+    /// `isCancelled: { false }`, so pressing Stop during a forty-gigabyte
+    /// video did nothing until that video had finished copying.
+    @Test("stopping mid-file leaves the original and removes the half-copy")
+    func stoppingMidCopyLeavesNothingBehind() throws {
+        let source = try folder()
+        let destination = try folder()
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: destination)
+        }
+
+        let file = source.appending(path: "big.mov")
+        try Data(count: 4 * 1_024 * 1_024).write(to: file)
+        var status = stat()
+        #expect(lstat(file.path(percentEncoded: false), &status) == 0)
+        let item = Offload.Item(
+            path: file.path(percentEncoded: false),
+            relativePath: "big.mov",
+            bytes: Int64(status.st_size),
+            fileID: UInt64(status.st_ino),
+            modified: Inventory.referenceSeconds(fromUnix: Int64(status.st_mtimespec.tv_sec)),
+            isDirectory: false
+        )
+
+        // Stopped after the first chunk, which is what pressing the button
+        // part-way through looks like from in here.
+        // Cancelled from inside the progress callback, which is what pressing
+        // the button part-way through looks like from in here. The token is
+        // the shared thing on purpose: the copy runs off the main actor.
+        let token = ScanToken()
+        let trashed = TrashedPaths()
+        let result = Offload.move(
+            item,
+            into: destination,
+            isCancelled: { token.isCancelled },
+            onProgress: { _ in token.cancel() },
+            sameVolume: { _, _ in false },
+            trash: { trashed.add($0) }
+        )
+
+        guard case .failed(let reason) = result else {
+            Issue.record("a stopped copy is not a completed one: \(result)")
+            return
+        }
+        #expect(reason == "stopped")
+
+        // The original is untouched and nothing of the copy is left.
+        #expect(trashed.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: file.path(percentEncoded: false)))
+        let left = try FileManager.default.contentsOfDirectory(
+            at: destination, includingPropertiesForKeys: nil, options: []
+        )
+        #expect(left.isEmpty, "left behind: \(left.map(\.lastPathComponent))")
+    }
+}
+
+@MainActor
+@Suite("Stopping an offload")
+struct OffloadStopTests {
+
+    /// The test above proves `Offload.move` honours cancellation, which it
+    /// always did. **The bug was the wiring**: the app handed it
+    /// `isCancelled: { false }`, so nothing it knew how to do ever happened.
+    /// This is the join — the button reaches the thing the copy is reading.
+    @Test("Stop reaches the copy, not just the loop around it")
+    func stopCancelsTheTokenTheCopyReads() {
+        let model = AppModel(settings: .temporary())
+        #expect(model.offloadToken == nil)
+
+        // What `runOffload` puts there before the first file.
+        let token = ScanToken()
+        model.offloadToken = token
+        #expect(!token.isCancelled)
+
+        model.stopOffload()
+        #expect(token.isCancelled)
+    }
+}
+
+/// Somewhere for the fake Trash to record what it was handed, from whichever
+/// thread the copy happened to be on.
+private final class TrashedPaths: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [URL] = []
+
+    var isEmpty: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths.isEmpty
+    }
+
+    func add(_ url: URL) {
+        lock.lock()
+        paths.append(url)
+        lock.unlock()
+    }
 }

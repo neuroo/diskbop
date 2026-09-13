@@ -144,6 +144,16 @@ struct ThroughputTests {
         search.searchText = "file-4242"
         queries.append(("search", search))
 
+        // What the largest disk the app will index costs to search, which is
+        // the number that decides whether this can stay on the thread that
+        // draws: `Settings.maximumEntries` is five million.
+        let biggest = Self.syntheticInventory(entries: 5_000_000)
+        var typed = FileQuery()
+        typed.searchText = "file-4242"
+        _ = InventoryQuery.run(typed, on: biggest)
+        let keystroke = InventoryQuery.run(typed, on: biggest)
+        report("search five million entries", keystroke.duration * 1000, budget: 16)
+
         for (label, query) in queries {
             // Twice: the first run pays for whatever the allocator does once.
             _ = InventoryQuery.run(query, on: inventory)

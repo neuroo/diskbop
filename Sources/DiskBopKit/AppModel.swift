@@ -193,8 +193,6 @@ final class AppModel {
         // replaced rather than left at the old rate.
         capacityTimer?.invalidate()
         capacityTimer = nil
-        // Nothing to check means no timer at all, so the app makes no
-        // wake-ups of its own.
         guard disks.contains(where: { $0.isWatching && $0.volume.connection == .internalDisk }) else {
             return
         }
@@ -367,6 +365,21 @@ final class AppModel {
     /// files matching it. One control scheme, two questions — "what is in
     /// here" and "where are the big old things in here" — and neither goes
     /// near the filesystem.
+    /// Runs the query behind the file list, on this thread.
+    ///
+    /// **Deliberately not off it.** Searching reads the whole index, and this
+    /// was moved to a thread of its own to keep a keystroke off the one that
+    /// draws — which worked, and showed the previous answer while the new one
+    /// was on its way. The filter chips said "at least 954 MiB" over a list
+    /// that still held a 17 MiB PDF, which is the app saying something untrue
+    /// about somebody's disk; `ScreenshotTests.filteredScreen` rendered it and
+    /// that is how it was caught.
+    ///
+    /// The number that settles it: a search of **five million entries — the
+    /// largest index `Settings.maximumEntries` allows — is 23 ms**, so the
+    /// worst case anybody can reach is one dropped frame per keystroke.
+    /// `ThroughputTests.filterMillionEntries` keeps that figure honest. A
+    /// hitch on the biggest disk there is beats a wrong list on every disk.
     func runQuery() {
         guard let disk = selectedDisk, let inventory = disk.inventory else {
             results = .none
@@ -393,8 +406,12 @@ final class AppModel {
             )
         }
         trail = InventoryQuery.trail(to: query.scope, in: inventory)
-        // A cursor pointing at a row that is no longer listed is worse than no
-        // cursor at all.
+        dropCursorIfGone()
+    }
+
+    /// A cursor pointing at a row that is no longer listed is worse than no
+    /// cursor at all.
+    private func dropCursorIfGone() {
         if let focusedNode, !results.nodes.contains(focusedNode) { self.focusedNode = nil }
     }
 

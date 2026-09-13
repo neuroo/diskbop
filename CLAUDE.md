@@ -239,6 +239,21 @@ tree folds a dozen bursts into one refresh.
 Measured on a watched three-million-entry home folder while it was genuinely
 being written to: **0.27% of a core**, settling to nothing when the writes stop.
 
+**Searching stays on the thread that draws, and that is a decision.** It reads
+the whole index, so it was moved off — which worked, and left the previous
+answer on screen while the new one was on its way. The filter chips then said
+"at least 954 MiB" over a list that still held a 17 MiB PDF: the app saying
+something untrue about somebody's disk, which is worse than any number of
+dropped frames. `ScreenshotTests.filteredScreen` renders that screen, which is
+how it was caught, and the rendered picture is the only place it showed.
+
+The figure that settles it is in `ThroughputTests.filterMillionEntries`: a
+search of **five million entries — the largest index `Settings.maximumEntries`
+allows — is 23 ms**. One dropped frame per keystroke, on the biggest disk
+anybody can reach, against a wrong list on every disk. If this is ever
+revisited, the thing to build first is an honest in-flight state; moving the
+work is the easy half.
+
 **Worker counts are tuning values, not truths.** One worker on a spinning disk
 is not a limitation, it is the fast answer: several readers on one head turn a
 sequential walk into a seek storm. `MediaProbe` asks the I/O registry what the

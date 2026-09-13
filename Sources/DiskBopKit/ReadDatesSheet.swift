@@ -17,6 +17,10 @@ struct ReadDatesSheet: View {
     let model: AppModel
     let disk: Disk
     let items: [MediaSet.Item]
+    /// Which index those node numbers belong to. Carried from the set rather
+    /// than read from the disk when the button is pressed, because the point
+    /// is to notice that the two have stopped agreeing.
+    let generation: UInt64
 
     @Environment(\.dismiss) private var dismiss
     @State private var progress = 0
@@ -105,7 +109,9 @@ struct ReadDatesSheet: View {
     private func start() {
         isWorking = true
         Task {
-            outcome = await model.readDates(for: disk, items: items) { done in
+            outcome = await model.readDates(
+                for: disk, items: items, generation: generation
+            ) { done in
                 progress = done
             }
             isWorking = false

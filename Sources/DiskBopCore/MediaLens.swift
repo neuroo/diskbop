@@ -110,9 +110,18 @@ public struct MediaSet: Sendable {
     public let photoCount: Int
     public let videoCount: Int
     public let allocated: Int64
+    /// Which index these items' node numbers belong to.
+    ///
+    /// The set is rebuilt whenever the screen's inputs change, but a button
+    /// pressed on it is answered later — and "Read dates from the files" turns
+    /// these node numbers into paths and opens them. A rescan in between would
+    /// have it reading files nobody pointed at, which is the one thing that
+    /// path must not do.
+    public let generation: UInt64
 
-    public init(items: [Item]) {
+    public init(items: [Item], generation: UInt64 = 0) {
         self.items = items
+        self.generation = generation
         withRecords = items.count { $0.entry != nil }
         photoCount = items.count { !$0.isVideo }
         videoCount = items.count(where: \.isVideo)
@@ -168,6 +177,9 @@ public struct MediaSet: Sendable {
                 ))
             }
         }
-        return Self(items: items.sorted { $0.allocated > $1.allocated })
+        return Self(
+            items: items.sorted { $0.allocated > $1.allocated },
+            generation: inventory.generation
+        )
     }
 }

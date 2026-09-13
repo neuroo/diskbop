@@ -272,6 +272,24 @@ bug, not a style issue.
 - **A child is always numbered after its parent.** The rollup, the graft and the
   snapshot all depend on it. New nodes go on the end; removals become
   tombstones, because otherwise every node index the app is holding would move.
+- **Anything holding node numbers holds `Inventory.generation` with them.**
+  Node numbers belong to one state of one index, and *every* place that kept
+  them across a change had decided with the entry count — which two states of
+  an index share all the time: a file added and one removed, a rescan of a
+  tree nobody touched. That one weak test cost four separate bugs. The child
+  map answered with another folder's children and the refresh tombstoned real
+  files; the duplicates report was shown as current, and its only interaction
+  is "Keep this one", which chooses the others for the Trash; Sift was cleared
+  only by pressing Done, so a rescan left it showing whatever was at those
+  numbers and a compaction left it reading past the end; and the Reel's set
+  turned stale nodes into paths for *reading dates out of files*, which is one
+  of the three things this app does to a file's contents at all.
+
+  A generation is a random 64-bit value set when an index is **built** — a
+  scan, a decode, a compaction — and deliberately not when one is appended to,
+  because a refresh patches the map alongside the appends and that map is
+  still good. If you add something that remembers a node number, remember
+  where it came from too.
 - **A patched `ChildIndex` must answer exactly as a freshly built one would**,
   for every node, in the same order. A refresh patches the map as it appends
   rather than rebuilding it, so this is the same discipline the rest of a

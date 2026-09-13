@@ -269,12 +269,22 @@ extension AppModel {
     ///
     /// The only place in the app that opens a photo, and it happens because
     /// somebody pressed a button that said it would.
+    /// Opens each chosen file far enough to read the date out of its header.
+    ///
+    /// **One of the three places DiskBop reads a file at all**, so which files
+    /// it opens has to be exactly the ones somebody pointed at. `items` are
+    /// node numbers, and node numbers belong to one state of one index: a
+    /// rescan between the sheet being filled in and the button being pressed
+    /// would turn them into somebody else's paths. `generation` is what says
+    /// they still mean what they meant.
     func readDates(
         for disk: Disk,
         items: [MediaSet.Item],
+        generation: UInt64,
         onProgress: @escaping @MainActor (Int) -> Void
     ) async -> HeaderReader.Outcome {
-        guard let inventory = disk.inventory else { return HeaderReader.Outcome() }
+        guard let inventory = disk.inventory,
+              inventory.generation == generation else { return HeaderReader.Outcome() }
         isReadingDates = true
         defer {
             isReadingDates = false

@@ -44,7 +44,9 @@ struct MediaView: View {
         .task(id: queryKey) { apply() }
         .onDisappear { disk.mediaGatherer?.cancel() }
         .sheet(isPresented: $isReadingDates) {
-            ReadDatesSheet(model: model, disk: disk, items: set.items)
+            ReadDatesSheet(
+                model: model, disk: disk, items: set.items, generation: set.generation
+            )
         }
     }
 

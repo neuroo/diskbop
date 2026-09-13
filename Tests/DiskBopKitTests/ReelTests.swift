@@ -261,4 +261,29 @@ struct DuplicateAppTests {
         model.leaveSiftIfRenumbered(disk)
         #expect(model.sift.nodes.isEmpty)
     }
+
+    /// Reading dates opens files, which is one of the three things DiskBop
+    /// does to a file's contents at all. The sheet is filled in from node
+    /// numbers and the button is pressed later, so a rescan in between would
+    /// turn those numbers into somebody else's paths — and it would open
+    /// those instead.
+    @MainActor
+    @Test("reading dates does nothing if the disk was read again first")
+    func readingDatesRefusesADifferentIndex() async throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        let children = ChildIndex(inventory)
+        let set = MediaSet.of(inventory, children: children, table: disk.mediaTable)
+        #expect(!set.items.isEmpty)
+        #expect(set.generation == inventory.generation)
+
+        // The index these node numbers came from is gone.
+        let outcome = await model.readDates(
+            for: disk, items: set.items, generation: set.generation &+ 1
+        ) { _ in }
+        #expect(outcome.reads.isEmpty)
+        #expect(outcome.failed == 0)
+        #expect(outcome.skippedCloudOnly == 0)
+    }
 }

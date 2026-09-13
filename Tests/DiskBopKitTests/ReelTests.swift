@@ -1,0 +1,233 @@
+//
+//  ReelTests.swift
+//  DiskBopKitTests
+//
+//  The sentence the Reel exists to be able to say, and the promise that
+//  choosing in one place and choosing in another are the same list.
+//
+
+import Testing
+@testable import DiskBopCore
+@testable import DiskBopKit
+
+@MainActor
+@Suite("The Reel")
+struct ReelTests {
+
+    @Test("An event says how much of it is already on another disk")
+    func theSentence() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        let set = model.mediaSet(for: disk)
+        let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
+        let event = try #require(events.first { $0.grouping == .run })
+
+        // The sample's second disk holds the same tree, so every item matches.
+        let sentence = try #require(model.elsewhereSentence(for: event, on: disk))
+        #expect(sentence.hasPrefix("All \(event.count) are also on "))
+        #expect(sentence.contains("last seen"))
+    }
+
+    @Test("Nothing is said when nothing matches")
+    func silenceIsNotEvidence() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        // Every other disk forgets its file list, so there is nothing to
+        // match against — and absence of a twin is not evidence of anything.
+        for other in model.disks where other.identity != disk.identity {
+            other.twins = nil
+            other.inventory = nil
+        }
+        let set = model.mediaSet(for: disk)
+        let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
+        let event = try #require(events.first)
+        #expect(model.elsewhereSentence(for: event, on: disk) == nil)
+    }
+
+    @Test("Partly elsewhere says how many, and how many are not")
+    func partial() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        let other = try #require(model.disks.first { $0.identity != disk.identity && $0.twins != nil })
+
+        // The other disk keeps only some of it.
+        let theirs = try #require(other.inventory)
+        var trimmed = theirs
+        for node in 1..<trimmed.count where trimmed.name(of: node).hasPrefix("IMG_22") {
+            trimmed.modified[node] += 9_999
+        }
+        other.twins = Twins.Table(
+            of: trimmed,
+            disk: other.identity,
+            diskName: other.volume.name,
+            lastSeen: other.lastSeen
+        )
+
+        let set = model.mediaSet(for: disk)
+        let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
+        let event = try #require(events.first { $0.grouping == .run })
+        let sentence = model.elsewhereSentence(for: event, on: disk)
+        #expect(sentence?.contains(" are not.") == true)
+    }
+
+    @Test("Choosing in Sift and ticking in the grid are the same list")
+    func oneSelection() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        let set = model.mediaSet(for: disk)
+        let first = try #require(set.items.first?.node)
+        let second = try #require(set.items.dropFirst().first?.node)
+
+        // The grid's checkbox.
+        model.review.toggle(node: first, in: inventory)
+        // What Space does in Sift is the same call on the same list.
+        model.sift(set.items.map(\.node), on: disk)
+        model.review.toggle(node: second, in: inventory)
+
+        #expect(model.review.count == 2)
+        #expect(model.review.contains(node: first, in: inventory))
+        #expect(model.review.contains(node: second, in: inventory))
+    }
+
+    @Test("Marking something as looked at is a fact about attention, not the file")
+    func lookedAt() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        let set = model.mediaSet(for: disk)
+        let node = try #require(set.items.first?.node)
+        let id = inventory.fileID[Int(node)]
+
+        model.markLookedAt(node, on: disk)
+        #expect(disk.mediaTable[id]?.wasLookedAt == true)
+
+        // The lens that uses it excludes it, and nothing else changed.
+        var query = MediaQuery()
+        query.lens = .notLookedAt
+        let after = model.mediaSet(for: disk).run(query, in: inventory)
+        #expect(!after.items.contains { $0.node == node })
+        #expect(inventory.allocatedSize[Int(node)] > 0)
+
+        // And it can be taken back.
+        model.markLookedAt(node, on: disk, at: nil)
+        #expect(disk.mediaTable[id]?.wasLookedAt == false)
+    }
+}
+
+@MainActor
+@Suite("Sifting")
+struct SiftTests {
+
+    /// Sift, opened on a burst, with everything a test needs to ask about it.
+    private struct Open {
+        let model: AppModel
+        let disk: Disk
+        let stacks: [MediaGrouping.Stack]
+    }
+
+    private func opened() throws -> Open {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        let set = model.mediaSet(for: disk)
+        var query = MediaQuery()
+        query.lens = .bursts
+        let results = set.run(query, in: inventory)
+        model.sift(results.items.map(\.node), on: disk, stacks: results.stacks)
+        return Open(model: model, disk: disk, stacks: results.stacks)
+    }
+
+    @Test("The stack button chooses the others and never the one on screen")
+    func theOthers() throws {
+        let open = try opened()
+        let model = open.model
+        let inventory = try #require(open.disk.inventory)
+        let stack = try #require(open.stacks.first)
+        let onScreen = try #require(stack.members.first)
+        let others = stack.members.filter { $0 != onScreen }
+
+        model.choose(others, on: open.disk)
+
+        #expect(model.review.count == others.count)
+        #expect(!model.review.contains(node: onScreen, in: inventory))
+        for node in others {
+            #expect(model.review.contains(node: node, in: inventory))
+        }
+    }
+
+    @Test("Leaving keeps what was chosen")
+    func leavingKeepsTheList() throws {
+        let open = try opened()
+        let model = open.model
+        let inventory = try #require(open.disk.inventory)
+        let node = try #require(model.sift.nodes.first)
+        model.review.toggle(node: node, in: inventory)
+
+        model.leaveSift()
+
+        #expect(model.sift.nodes.isEmpty)
+        #expect(model.sift.stacks.isEmpty)
+        #expect(model.review.contains(node: node, in: inventory))
+    }
+}
+
+@MainActor
+@Suite("Duplicates on a disk")
+struct DuplicateAppTests {
+
+    @Test("Keeping one chooses the others, and never the one kept")
+    func keepingOne() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+        let nodes = Array(model.results.nodes.prefix(3))
+        let group = Duplicates.Group(nodes: nodes, bytes: 1_000, sharingStorage: [])
+
+        let kept = try #require(nodes.first)
+        model.chooseOthers(in: group, keeping: kept, on: disk)
+
+        #expect(model.review.count == nodes.count - 1)
+        #expect(!model.review.contains(node: kept, in: inventory))
+        for other in nodes.dropFirst() {
+            #expect(model.review.contains(node: other, in: inventory))
+        }
+    }
+
+    @Test("A map is never read, whatever it lists")
+    func notForAMap() throws {
+        let model = SampleDisks.model()
+        model.adopt(SampleDisks.map())
+        let disk = try #require(model.selectedDisk)
+        #expect(!model.canFindDuplicates(on: disk))
+        #expect(model.duplicateWork(for: disk).files >= 0)
+    }
+
+    @Test("Nor is a disk that is not plugged in")
+    func notWhenDisconnected() throws {
+        let model = SampleDisks.model(selecting: 3)
+        let disk = try #require(model.selectedDisk)
+        #expect(!disk.volume.isMounted)
+        #expect(!model.canFindDuplicates(on: disk))
+    }
+
+    @Test("A report from an older index says it is out of date")
+    func staleReport() throws {
+        let model = SampleDisks.model()
+        let disk = try #require(model.selectedDisk)
+        let inventory = try #require(disk.inventory)
+
+        var report = Duplicates.Report()
+        report.groups = [Duplicates.Group(nodes: [1, 2], bytes: 100, sharingStorage: [])]
+        disk.duplicates = report
+        disk.duplicatesOfIndex = inventory.count
+        #expect(!model.duplicatesAreStale(on: disk))
+
+        // The disk was read again and something changed.
+        disk.duplicatesOfIndex = inventory.count - 1
+        #expect(model.duplicatesAreStale(on: disk))
+    }
+}

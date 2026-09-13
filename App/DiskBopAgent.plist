@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  DiskBop's background agent. Copied into
+	  Contents/Library/LaunchAgents/com.neuroo.diskbop.agent.plist by
+	  Scripts/build-app.sh, which is where SMAppService.agent(plistName:)
+	  looks for it. Nothing is installed into ~/Library/LaunchAgents and
+	  there is no privileged helper: unregistering takes the whole thing
+	  away again.
+
+	  The label has to match the filename, and the program is a path inside
+	  the app bundle, so the agent is the same signed code as the app and is
+	  covered by the same sandbox.
+	-->
+	<key>Label</key>
+	<string>com.neuroo.diskbop.agent</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/DiskBopAgent</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>BUNDLE_IDENTIFIER</string>
+	</array>
+	<!--
+	  RunAtLoad starts it when the switch is turned on and again at every
+	  login. KeepAlive is deliberately false: an agent with nothing to keep
+	  current stops, and a stopped agent costs nothing. WatchPaths is what
+	  brings it back — the app rewrites disks.json whenever somebody starts
+	  or stops watching a disk, and that is the only thing that can give the
+	  agent new work while it is not running.
+
+	  The path is rewritten by Scripts/build-app.sh for a sandboxed build,
+	  where DiskBop's Application Support folder lives in the container.
+	  launchd expands the tilde against the real home folder; it is not
+	  inside the sandbox and does not see the redirect.
+	-->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>WatchPaths</key>
+	<array>
+		<string>~/Library/Application Support/DiskBop</string>
+	</array>
+	<!--
+	  Work nobody asked for, running while somebody else uses the Mac. The
+	  scanner's own threads drop to background priority as well
+	  (ScanOptions.isPassive); this is the rest of the process.
+	-->
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>LowPriorityBackgroundIO</key>
+	<true/>
+</dict>
+</plist>

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  DiskBop reads what the user hands it and nothing else.
+
+	  The open panel is the grant: `user-selected.read-write` is what makes a
+	  chosen folder readable, and the write half is only there so an item can
+	  be moved to the Trash later. `bookmarks.app-scope` is what lets that
+	  grant survive a relaunch, so nobody has to pick their disk again every
+	  morning.
+
+	  There is deliberately no network entitlement of any kind. Nothing about
+	  a disk utility needs one, and its absence is checkable.
+	-->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+</dict>
+</plist>

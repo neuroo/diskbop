@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>DiskBop</string>
+	<key>CFBundleExecutable</key>
+	<string>DiskBop</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>BUNDLE_IDENTIFIER</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>DiskBop</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>MARKETING_VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>BUILD_NUMBER</string>
+	<!--
+	  DiskBop encrypts nothing and has no networking of any kind: no request
+	  leaves the Mac, and there is no code in the binary that could make one.
+	  Declaring it here is what stops App Store Connect asking about export
+	  compliance on every upload. Revisit this if that ever changes.
+	-->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<!--
+	  A disk map: one person's file list, packaged so someone else can look
+	  through it. Declared so double-clicking one opens DiskBop, and declared
+	  as ours because nothing else reads it.
+	-->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>DiskBop Disk Map</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.neuroo.diskbop.map</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.neuroo.diskbop.map</string>
+			<key>UTTypeDescription</key>
+			<string>DiskBop Disk Map</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>diskbop</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<!--
+	  A Dock icon, unlike PasteBop. DiskBop has a window someone sits in front
+	  of and comes back to; an accessory app with a real window is reachable
+	  only from the menu bar, and cannot be found with Command-Tab.
+	-->
+	<key>LSUIElement</key>
+	<false/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>COPYRIGHT</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<!--
+	  Required-reason API declarations belong in a privacy manifest, which a
+	  Store build needs. DiskBop reads volume capacity and file timestamps;
+	  both have declared reasons. See PRIVACY.md.
+	-->
+</dict>
+</plist>

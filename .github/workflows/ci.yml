@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Nothing here writes to the repository; checkout is the only thing that
+# needs the token at all.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install SwiftLint
+        run: command -v swiftlint || brew install swiftlint
+
+      - name: Lint
+        run: swiftlint lint --strict
+
+      # unused_declaration and unused_import need the compiler's view of the
+      # module, so they only run against a real build log.
+      - name: Dead code
+        run: |
+          swift build --build-tests -v > "$RUNNER_TEMP/build.log" 2>&1
+          swiftlint analyze --strict --compiler-log-path "$RUNNER_TEMP/build.log"
+
+  test:
+    name: Test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      # Fails if Package.resolved is missing or stale, so a dependency can
+      # never be silently upgraded by a build. No-op while there are none.
+      - name: Verify the lockfile
+        run: swift build --only-use-versions-from-resolved-file
+
+      - name: Test (debug)
+        run: swift test
+
+      # Release mode is where the scanner is actually built the way it ships,
+      # and the only mode where a throughput number means anything.
+      - name: Test (release)
+        run: swift test -c release
+
+  screens:
+    name: Render the screens
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Renders every screen in both appearances from the real views. It
+      # catches a layout that throws, and a colour that was only ever defined
+      # for one appearance, without anyone opening the app.
+      - name: Render
+        run: DISKBOP_SCREENSHOTS="$RUNNER_TEMP/screens" swift test --filter ScreenshotTests
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: screens-${{ github.sha }}
+          path: ${{ runner.temp }}/screens/*.png
+          if-no-files-found: error
+
+  app:
+    name: Build app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build app bundle
+        run: Scripts/build-app.sh
+
+      - name: Package
+        run: Scripts/package.sh
+
+      - name: Check the bundle is well formed
+        run: |
+          set -euo pipefail
+          plutil -lint dist/DiskBop.app/Contents/Info.plist
+          codesign --verify --strict --verbose=2 dist/DiskBop.app
+          ARCHS="$(lipo -archs dist/DiskBop.app/Contents/MacOS/DiskBop)"
+          echo "architectures: $ARCHS"
+          [ "$ARCHS" = "arm64" ]
+          test -f dist/DiskBop.app/Contents/Resources/AppIcon.icns
+          test -f dist/DiskBop.app/Contents/Resources/Assets.car
+          # The agent and the launchd plist that registers it. A missing plist
+          # is a switch in Settings that fails the moment it is touched.
+          AGENT=dist/DiskBop.app/Contents/Library/LaunchAgents/com.neuroo.diskbop.agent.plist
+          plutil -lint "$AGENT"
+          test -x dist/DiskBop.app/Contents/MacOS/DiskBopAgent
+
+      # The one claim in the README that a build can check by itself, and it
+      # has to hold for the background agent too: that one runs when nobody is
+      # looking, so it is the binary the claim matters most about.
+      - name: No networking
+        run: |
+          set -euo pipefail
+          for BINARY in dist/DiskBop.app/Contents/MacOS/DiskBop \
+                        dist/DiskBop.app/Contents/MacOS/DiskBopAgent; do
+            if otool -L "$BINARY" | grep -Ei 'CFNetwork|Network\.framework|libcurl'; then
+              echo "$(basename "$BINARY") links a networking library" >&2
+              exit 1
+            fi
+          done
+          echo "no networking libraries linked"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: DiskBop-${{ github.sha }}
+          path: dist/*.dmg
+          if-no-files-found: error

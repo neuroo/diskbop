@@ -14,7 +14,21 @@ import Foundation
 /// columns it needs, which is what keeps a one-million-entry filter inside a
 /// frame. Names live in one packed UTF-8 blob for the same reason: a million
 /// `String`s cost more to allocate during a scan than the scan does.
-public struct Inventory: Sendable {
+public struct Inventory: Sendable, CustomStringConvertible {
+
+    /// What an index is, in one line.
+    ///
+    /// Without this, any failed expectation that mentions an inventory prints
+    /// every column of it — several thousand numbers for a fixture, and
+    /// megabytes for anything real — which buries the one value the assertion
+    /// was about. Swift Testing captures the whole expression, so the cheapest
+    /// way to keep a failure readable is for the big thing in it to describe
+    /// itself briefly.
+    public var description: String {
+        let covered = isCompletelyCovered ? "" : ", \(unreadable.count) unreadable"
+        return "Inventory(\(root.lastPathComponent): \(count) entries, "
+            + "\(removedCount) removed\(covered))"
+    }
 
     public struct Flags: OptionSet, Sendable {
         public let rawValue: UInt16

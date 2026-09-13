@@ -407,4 +407,29 @@ struct AppModelTests {
         await model.refreshVolumes(readCapacity: false)
         #expect(disk.failure == message || model.disks.allSatisfy { $0.identity != disk.identity })
     }
+
+    /// Setting a filter has to have narrowed the list by the time `runQuery`
+    /// returns, because every one of its two dozen callers is a redraw that
+    /// happens straight afterwards. Nothing in the app waits for an answer.
+    @MainActor
+    @Test("a filter has narrowed the list before runQuery returns")
+    func filteringIsDoneWhenItReturns() async throws {
+        var fixture = try FixtureTree(name: "model-filter")
+        defer { fixture.remove() }
+        try fixture.file("big.bin", bytes: 4_000_000)
+        try fixture.file("small.bin", bytes: 900_000)
+
+        let model = AppModel(settings: .temporary())
+        let disk = mountedDisk(at: fixture.root, name: "Audit filter")
+        showing(disk, in: model)
+        await model.scan(disk)
+        #expect(model.results.nodes.count == 2)
+
+        model.query.minimumBytes = 2_000_000
+        model.runQuery()
+
+        let inventory = try #require(disk.inventory)
+        #expect(model.results.nodes.count == 1)
+        #expect(model.results.nodes.map { inventory.name(of: Int($0)) } == ["big.bin"])
+    }
 }

@@ -22,6 +22,12 @@ struct SiftView: View {
     let inventory: Inventory
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// "Shares its storage with…", for the item being looked at.
+    ///
+    /// Held rather than asked for: the answer is a pass over the whole index,
+    /// and asking inside the body ran it on every redraw of a screen somebody
+    /// arrows through.
+    @State private var sharedPhrase: String?
 
     private var nodes: [Int32] { model.sift.nodes }
     private var node: Int32? {
@@ -149,8 +155,8 @@ struct SiftView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.inkSoft)
             }
-            if let shared = inventory.sharedStoragePhrase(for: at) {
-                Text(shared)
+            if let sharedPhrase {
+                Text(sharedPhrase)
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.warning)
                     .fixedSize(horizontal: false, vertical: true)
@@ -160,6 +166,10 @@ struct SiftView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 24)
         .padding(.vertical, 10)
+        // Worked out when the item changes, not while it is being drawn.
+        // `sharedStoragePhrase` walks the whole index, and this ran on every
+        // redraw of a screen somebody holds an arrow key down on.
+        .task(id: node) { sharedPhrase = inventory.sharedStoragePhrase(for: at) }
     }
 
     private func line(_ at: Int, entry: MediaTable.Entry?) -> String {

@@ -389,14 +389,19 @@ extension AppModel {
 
         // Another scan took the disk while this one ran; it owns `phase` now.
         guard disk.scanToken === token else { return }
-        if case .success(let result) = outcome, !result.wasCancelled {
+        if case .success(let result) = outcome, result.isUsable {
             disk.endScan(entries: result.inventory.count)
         }
         disk.phase = nil
         disk.scanToken = nil
         switch outcome {
         case .success(let result):
-            guard !result.wasCancelled else { return }
+            guard result.isUsable else { return }
+            // A disk larger than the limit in Settings is indexed as far as
+            // the limit and said to be partial. Throwing it away instead left
+            // somebody with an empty window, no error, and a settings screen
+            // promising the scan would "stop and say so".
+            disk.stoppedAtEntryLimit = result.reachedEntryLimit
             disk.inventory = result.inventory
             closeTheGap(for: disk)
             disk.childIndex = await ScanService.childIndex(of: result.inventory)

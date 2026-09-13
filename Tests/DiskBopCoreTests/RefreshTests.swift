@@ -182,9 +182,9 @@ struct RefreshTests {
         )
     }
 
-    @Test("a folder that became unreadable stops claiming to be covered")
-    func folderBecameUnreadable() throws {
-        var fixture = try FixtureTree(name: "refresh-denied")
+    @Test("a folder that was deleted takes its contents with it")
+    func folderWasDeleted() throws {
+        var fixture = try FixtureTree(name: "refresh-deleted")
         defer { fixture.remove() }
         try fixture.file("open/file.bin", bytes: 4096)
 
@@ -198,6 +198,8 @@ struct RefreshTests {
         )
         #expect(outcome.removed == 2)
         #expect(inventory.totalAllocated == 0)
+        // Gone is not the same as unreadable: nothing is claimed to be missed.
+        #expect(inventory.isCompletelyCovered)
     }
 
     @Test("refreshing a quiet tree changes nothing at all")

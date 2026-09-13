@@ -166,6 +166,15 @@ public struct ScanResult: Sendable {
     /// True when `maximumEntries` stopped the walk. The result is real as far
     /// as it goes and must never be presented as complete.
     public let reachedEntryLimit: Bool
+
+    /// Whether there is an index here worth keeping.
+    ///
+    /// Stopping at `maximumEntries` cancels the scan token — that is how the
+    /// walk is stopped — so `wasCancelled` is true for both "somebody cancelled
+    /// this" and "this disk is bigger than the limit". Callers that tested the
+    /// one flag discarded the second case, which is the one that has an index
+    /// in it. Ask this instead.
+    public var isUsable: Bool { !wasCancelled || reachedEntryLimit }
 }
 
 /// Throttles progress so a scan cannot spend its time telling the window about

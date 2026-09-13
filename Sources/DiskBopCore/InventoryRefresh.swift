@@ -133,7 +133,17 @@ public enum InventoryRefresh {
         // A shallower dirty directory may already have tombstoned this one.
         guard !inventory.flags(of: Int(node)).contains(.removed) else { return }
 
-        guard case .success(let handle) = DirectoryHandle.open(path: inventory.path(of: Int(node))) else {
+        let opened = DirectoryHandle.open(path: inventory.path(of: Int(node)))
+        guard case .success(let handle) = opened else {
+            // **Why it failed decides what happened.** This used to treat any
+            // failure as "gone" and tombstone the whole subtree — so a folder
+            // whose permissions were taken away between two refreshes was
+            // reported as thousands of deleted files, which is exactly the
+            // mass deletion the coverage invariant exists to rule out.
+            if case .failure(let error) = opened, !Self.meansGone(error.code) {
+                inventory.markUnreadable(Int(node), errorCode: error.code)
+                return
+            }
             // Gone, or no longer a directory — `O_DIRECTORY` fails either way.
             // Everything under it goes, and the folder above it is re-read,
             // because a directory replaced by a file of the same name is a new
@@ -147,7 +157,15 @@ public enum InventoryRefresh {
         let failure = context.reader.fill(
             from: handle, into: &context.buffers, statistics: &context.statistics
         )
-        guard failure == 0 else { return }
+        // Opened but not readable: the same silence, recorded rather than
+        // skipped. Leaving it unmarked kept the old contents *and* let the
+        // index go on claiming it had seen everything.
+        guard failure == 0 else {
+            inventory.markUnreadable(Int(node), errorCode: failure)
+            return
+        }
+        // It read, so whatever was wrong with it before is not wrong now.
+        inventory.markReadable(Int(node))
 
         var arrived: [String: ScannedEntry] = [:]
         arrived.reserveCapacity(context.buffers.entries.count)
@@ -179,6 +197,18 @@ public enum InventoryRefresh {
         for (childName, entry) in arrived {
             add(entry, named: childName, under: node, in: &inventory, context: context)
         }
+    }
+
+    /// Whether an `open` failure means the directory is not there any more, as
+    /// opposed to not readable by us.
+    ///
+    /// `O_DIRECTORY` is what turns "it is a file now" into `ENOTDIR`, and that
+    /// is a removal as far as the index is concerned: the parent's next read
+    /// finds the file that replaced it. Everything else — permission taken
+    /// away, too many open files, a disk that went out from under us — is a
+    /// folder this refresh could not see, which is a different fact.
+    private static func meansGone(_ code: Int32) -> Bool {
+        code == ENOENT || code == ENOTDIR || code == ENAMETOOLONG
     }
 
     private static func name(of entry: ScannedEntry, in bytes: ContiguousArray<UInt8>) -> String {

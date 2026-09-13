@@ -62,6 +62,15 @@ extension AppModel {
         return disk
     }
 
+    /// Writes `disks.json`, but only when it would say something different.
+    ///
+    /// **This is the same failure class as the 273 MB index loop**, arrived at
+    /// from the other end: the file is small, so nobody thought about how
+    /// often it was written — and it is written on every refresh and every
+    /// capacity reading. It sits in the folder launchd watches, so each of
+    /// those writes was a stopped agent being started again to discover there
+    /// was nothing to do. `.sortedKeys` is what makes comparing the bytes a
+    /// fair test of whether anything changed.
     func saveRecords() {
         guard let url = AppSupport.disksFile() else { return }
         let encoder = JSONEncoder()
@@ -69,7 +78,27 @@ extension AppModel {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(disks.map(DiskRecord.init)) else { return }
-        try? data.write(to: url, options: .atomic)
+        lastWrittenRecords = Self.write(data, to: url, ifDifferentFrom: lastWrittenRecords)
+    }
+
+    /// Writes `data` only when it would say something different, and hands
+    /// back what is on disk now.
+    ///
+    /// Separated from `saveRecords` so it can be tested against a file of its
+    /// own: a test of "does this write too often" that ran against the real
+    /// container would be writing the container of an installed copy, which is
+    /// how this one started out.
+    ///
+    /// A failed write leaves the previous bytes in place, so the next attempt
+    /// tries again rather than believing a write that did not happen.
+    static func write(_ data: Data, to url: URL, ifDifferentFrom previous: Data?) -> Data? {
+        guard data != previous else { return previous }
+        do {
+            try data.write(to: url, options: .atomic)
+            return data
+        } catch {
+            return previous
+        }
     }
 
     /// An index is filenames and sizes in the clear. For an encrypted disk
@@ -81,7 +110,6 @@ extension AppModel {
     /// job is to make the *next launch* fast, so rewriting hundreds of
     /// megabytes on every burst of changes buys nothing and costs real writes.
     func saveIndex(for disk: Disk, force: Bool = false) async {
-        saveRecords()
         guard !disk.volume.isEncrypted,
               let inventory = disk.inventory,
               let url = AppSupport.indexFile(for: disk.identity.rawValue) else { return }
@@ -90,7 +118,38 @@ extension AppModel {
             return
         }
         disk.indexSavedAt = Date()
+        // Behind the throttle, not in front of it. `filesUpdatedAt` moves on
+        // every refresh that finds anything, so writing the records first made
+        // `disks.json` a per-burst write however little it had to say — and
+        // that file is the one launchd watches. The card's "updated 2 minutes
+        // ago" does not need saving more often than the index it describes.
+        saveRecords()
         await ScanService.saveIndex(inventory, to: url)
+    }
+
+    /// Writes every index worth writing, here, before the process goes.
+    ///
+    /// `applicationWillTerminate` used to start a `Task` per disk and return.
+    /// The process exits at the end of that function, so those tasks were
+    /// almost never run and the save that exists to make the next launch fast
+    /// was, in practice, not happening. This writes on the calling thread —
+    /// `ScanService.saveIndex` hops to another one and waits on a continuation
+    /// nobody will be alive to resume.
+    ///
+    /// **Disks the agent is keeping are skipped.** Its copy has been kept
+    /// current while the window was closed, so it is the newer one; writing
+    /// ours over it means the agent adopts our older view of the disk at its
+    /// next wake and quietly loses everything that changed in between.
+    func saveIndexesNow() {
+        saveRecords()
+        for disk in disks {
+            guard !disk.volume.isEncrypted,
+                  let inventory = disk.inventory,
+                  !agent.isKeeping(disk.identity),
+                  let url = AppSupport.indexFile(for: disk.identity.rawValue) else { continue }
+            try? InventorySnapshot.write(inventory, to: url)
+            disk.indexSavedAt = Date()
+        }
     }
 
     private static let indexSaveInterval: TimeInterval = 60

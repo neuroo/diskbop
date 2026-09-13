@@ -199,4 +199,45 @@ struct ChildIndexTests {
         #expect(RefreshTests.Shape(inventory) == RefreshTests.Shape(rescanned))
         #expect(Self.firstDisagreement(between: try #require(stale), and: inventory) == nil)
     }
+
+    /// The tripwire used to be "do these have the same number of nodes", and
+    /// two scans of a tree nobody touched have exactly that in common — while
+    /// numbering it differently, because batches are appended in whatever
+    /// order the workers finish. A map that passed on the count alone then
+    /// answered with another folder's children, and the refresh that trusted
+    /// it tombstoned files that were really there.
+    ///
+    /// The agent reached this through `adoptForeignIndexes`, which takes the
+    /// index the app just wrote while holding a map of its own.
+    @Test("a map does not account for a different scan of the same tree")
+    func mapIsRefusedAcrossScans() throws {
+        var fixture = try FixtureTree(name: "childindex-across-scans")
+        defer { fixture.remove() }
+        for branch in 0..<6 {
+            for leaf in 0..<8 {
+                try fixture.file("branch-\(branch)/leaf-\(leaf).bin", bytes: 512)
+            }
+        }
+
+        let first = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        let second = try DirectoryScanner.scan(root: fixture.root).get().inventory
+
+        // Nothing changed on disk between them, so the count cannot tell them
+        // apart — which is the whole point.
+        #expect(first.count == second.count)
+        #expect(first.generation != second.generation)
+
+        let map = ChildIndex(first)
+        #expect(map.accounts(for: first))
+        #expect(!map.accounts(for: second))
+
+        // And a map still accounts for the index it was built from after that
+        // index is appended to, or every refresh would rebuild one.
+        var grown = first
+        var carried: ChildIndex? = map
+        try fixture.file("branch-0/extra.bin", bytes: 64)
+        let dirty = fixture.root.appending(path: "branch-0").path(percentEncoded: false)
+        _ = InventoryRefresh.apply(dirtyPaths: [dirty], to: &grown, children: &carried)
+        #expect(carried?.accounts(for: grown) == true)
+    }
 }

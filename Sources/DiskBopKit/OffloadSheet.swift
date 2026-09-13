@@ -23,6 +23,13 @@ struct OffloadSheet: View {
     @State private var folder: URL?
     @State private var grant: FolderAccess.Grant?
     @State private var problem: String?
+    /// Which chosen items share their bytes with something not chosen.
+    ///
+    /// Worked out once when the list changes. It was a computed property read
+    /// from the body, and it walks the whole index *per chosen item* — so a
+    /// sheet with forty items in it did forty passes over a million entries,
+    /// on every redraw.
+    @State private var sharedWarning: String?
 
     private var items: [ReviewSelection.Item] { model.review.chosen }
     private var total: Int64 { items.reduce(0) { $0 + $1.allocated } }
@@ -53,6 +60,7 @@ struct OffloadSheet: View {
         .frame(width: 640, height: 560)
         .background { WindowBackground() }
         .onAppear { if destination == nil { destination = candidates.first } }
+        .task(id: items.count) { sharedWarning = sharedStorageWarning() }
     }
 
     private var header: some View {
@@ -117,13 +125,17 @@ struct OffloadSheet: View {
     }
 
     /// Chosen items whose bytes are shared with something that is not chosen.
-    private var sharedWarning: String? {
+    ///
+    /// One map for the whole list rather than a walk of the index per item.
+    private func sharedStorageWarning() -> String? {
         guard let inventory = disk.inventory else { return nil }
+        let groups = StorageGroups(inventory)
+        guard !groups.isEmpty else { return nil }
         let chosen = Set(items.map(\.path))
         var names: [String] = []
         for item in items {
             guard let node = disk.childIndex?.node(for: item.path, in: inventory) else { continue }
-            let others = inventory.sharingStorage(with: Int(node))
+            let others = groups.sharing(with: Int(node), in: inventory)
             guard others.contains(where: { !chosen.contains(inventory.path(of: Int($0))) }) else {
                 continue
             }

@@ -50,6 +50,14 @@ public struct Inventory: Sendable {
         /// The file it was copied from does not carry this — it owns its
         /// bytes — and is found through `sharingStorage(with:)`.
         public static let sharesStorage = Self(rawValue: 1 << 11)
+        /// Set on the root when a walk stopped at `maximumEntries` rather than
+        /// at the end of the disk.
+        ///
+        /// Its own bit rather than `incompleteSubtree`, because the two are
+        /// cleared by different things: a folder that becomes readable again
+        /// takes its trail of `incompleteSubtree` with it, and the fact that
+        /// the walk never finished is not undone by that.
+        public static let stoppedEarly = Self(rawValue: 1 << 12)
     }
 
     /// Seconds since 2001, the same epoch as `Date.timeIntervalSinceReferenceDate`,
@@ -110,6 +118,22 @@ public struct Inventory: Sendable {
         public var reason: String { String(cString: strerror(errorCode)) }
     }
 
+    /// Which numbering of which tree this is.
+    ///
+    /// Node numbers belong to one state of one index, and a `ChildIndex` is
+    /// nothing but node numbers — so a map has to be able to tell that the
+    /// index under it has been replaced. It used to ask "do we have the same
+    /// number of nodes", and two scans of a tree that has not changed have
+    /// exactly that in common while numbering it differently, because batches
+    /// arrive in whatever order the workers finish. The map then answered with
+    /// another folder's children and the refresh tombstoned real files.
+    ///
+    /// Set when an index is *built* — a scan, a decode, a compaction — and
+    /// deliberately not when one is appended to, because a refresh patches the
+    /// map alongside the appends and that map is still good. Random rather
+    /// than counted so it needs no shared state between processes or threads.
+    public let generation: UInt64 = .random(in: 1...UInt64.max)
+
     init(
         storage: InventoryStorage,
         root: URL,
@@ -131,6 +155,25 @@ public struct Inventory: Sendable {
         self.deviceID = deviceID
         self.unreadable = unreadable
         self.cloneIDs = storage.cloneIDs
+    }
+
+    /// An index, out of the storage a scan filled, with what stopped the scan
+    /// recorded on it.
+    ///
+    /// Both engines end here so neither can forget: a walk that stopped at
+    /// `maximumEntries` covers part of a disk, and an index that does not say
+    /// so presents the part as the whole.
+    static func finished(
+        _ storage: InventoryStorage,
+        root: URL,
+        deviceID: Int32,
+        stoppedEarly: Bool
+    ) -> Self {
+        var inventory = storage.finish(root: root, deviceID: deviceID)
+        if stoppedEarly, !inventory.isEmpty {
+            inventory.flags[0] |= Flags.stoppedEarly.rawValue
+        }
+        return inventory
     }
 
     public static func empty(root: URL, deviceID: Int32 = 0) -> Self {
@@ -346,13 +389,7 @@ public struct Inventory: Sendable {
         for hole in subtree.unreadable {
             let moved = hole.node == 0 ? Int(owner) : base + Int(hole.node) - 1
             guard moved > 0, moved < count else { continue }
-            unreadable.append(UnreadableDirectory(node: Int32(moved), errorCode: hole.errorCode))
-            flags[moved] |= Flags.unreadable.rawValue
-            var current = Int(parent[moved])
-            while current >= 0, flags[current] & Flags.incompleteSubtree.rawValue == 0 {
-                flags[current] |= Flags.incompleteSubtree.rawValue
-                current = Int(parent[current])
-            }
+            markUnreadable(moved, errorCode: hole.errorCode)
         }
     }
 
@@ -427,7 +464,21 @@ public struct Inventory: Sendable {
     /// clones, snapshots and a shared APFS container all sit outside it.
     public var totalAllocated: Int64 { isEmpty ? 0 : allocatedSize[0] }
     public var totalLogical: Int64 { isEmpty ? 0 : logicalSize[0] }
-    public var isCompletelyCovered: Bool { unreadable.isEmpty }
+    /// Whether everything in scope was actually looked at.
+    ///
+    /// Two ways it can be false and both matter: a folder that could not be
+    /// read, and a walk that stopped at `maximumEntries`. The second used to
+    /// answer `true` here, because nothing was unreadable — so an index of the
+    /// first five million items of a larger disk presented itself as the whole
+    /// disk. The root carries `incompleteSubtree` in that case, which is the
+    /// same flag an unreadable folder puts on its ancestors, and it is in the
+    /// flags column so it survives being saved and read back.
+    public var isCompletelyCovered: Bool {
+        guard unreadable.isEmpty else { return false }
+        guard !isEmpty else { return true }
+        let root = flags(of: 0)
+        return !root.contains(.stoppedEarly) && !root.contains(.incompleteSubtree)
+    }
 }
 
 // A binding several columns deep closes on one line. Indenting each one

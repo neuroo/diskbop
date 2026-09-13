@@ -21,6 +21,10 @@ struct MediaDetails: View {
     let thumbnails: Thumbnails
 
     @State private var image: NSImage?
+    /// "Shares its storage with…", worked out when the item changes. The
+    /// answer is a pass over the whole index; asking for it in the body ran
+    /// one per redraw of a panel that redraws constantly.
+    @State private var sharedPhrase: String?
 
     private var at: Int { Int(node) }
     private var flags: Inventory.Flags { inventory.flags(of: at) }
@@ -75,8 +79,8 @@ struct MediaDetails: View {
                     note("Only in iCloud. It takes no room on this disk, and DiskBop will not "
                         + "download it. Download it in Finder first.")
                 }
-                if let shared = inventory.sharedStoragePhrase(for: at) {
-                    note(shared)
+                if let sharedPhrase {
+                    note(sharedPhrase)
                 }
                 if let twin = model.twinPhrase(for: node) {
                     note(twin + " DiskBop compares names, sizes and dates, never contents.")
@@ -101,7 +105,10 @@ struct MediaDetails: View {
         }
         .frame(width: 280)
         .background(Palette.card)
-        .task(id: node) { ask() }
+        .task(id: node) {
+            ask()
+            sharedPhrase = inventory.sharedStoragePhrase(for: at)
+        }
     }
 
     @ViewBuilder

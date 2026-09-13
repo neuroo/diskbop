@@ -221,6 +221,10 @@ public final class Agent {
                   let ours = disk.indexWrittenAt, written > ours,
                   let inventory = await AgentWork.loadIndex(from: disk.indexFile) else { continue }
             disk.inventory = inventory
+            // Their numbering, not ours. `accounts(for:)` refuses a map from
+            // another index now, but the map is worthless either way and
+            // keeping it only invites the next person to trust it.
+            disk.childIndex = nil
             disk.indexWrittenAt = written
             writeStatus()
         }

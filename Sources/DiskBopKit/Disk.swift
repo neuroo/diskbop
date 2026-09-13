@@ -138,6 +138,11 @@ final class Disk: Identifiable {
     /// the same folder rather than asking again.
     var offloadBookmark: Data?
     var failure: String?
+    /// True when the last scan stopped at the limit in Settings rather than at
+    /// the end of the disk. Not a failure — there is a real index of part of a
+    /// disk here — so it is said in the scope line beside the coverage, not in
+    /// `failure`.
+    var stoppedAtEntryLimit = false
 
     /// Held for as long as the app has permission to read the folder.
     var grant: FolderAccess.Grant?
@@ -284,9 +289,15 @@ final class Disk: Identifiable {
                     : "Only \(accessURL.lastPathComponent)"
             )
         }
-        if !inventory.isCompletelyCovered {
+        if !inventory.unreadable.isEmpty {
             let count = inventory.unreadable.count
             parts.append("\(count) folder\(count == 1 ? "" : "s") could not be read")
+        }
+        // Said in the number somebody would recognise from the setting they
+        // would have to change, rather than as "partly covered".
+        if stoppedAtEntryLimit {
+            parts.append("stopped at \(inventory.count.formatted()) items — "
+                + "the limit is in Settings")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

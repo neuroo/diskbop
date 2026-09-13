@@ -105,9 +105,12 @@ extension Agent {
         let outcome = await AgentWork.scan(
             root: disk.root, options: disk.scanOptions, token: token
         )
-        guard disk.token === token, !token.isCancelled else { return }
+        guard disk.token === token else { return }
         disk.token = nil
-        guard case .success(let result) = outcome, !result.wasCancelled else {
+        // `maximumEntries` cancels the token to stop the walk, so testing the
+        // token alone threw away a perfectly good index of a large disk — and
+        // then let go of the disk, so nothing picked it up again.
+        guard case .success(let result) = outcome, result.isUsable else {
             // The app asks again the next time it is opened.
             letGo(identity)
             return

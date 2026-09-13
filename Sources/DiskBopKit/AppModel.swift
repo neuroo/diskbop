@@ -47,6 +47,14 @@ final class AppModel {
     /// See `AppModel+Agent.swift`: while it has a disk, the app does not
     /// watch that disk itself.
     let agent: AgentBridge
+    /// The bytes `disks.json` was last written with.
+    ///
+    /// That file lives in the folder launchd watches, which is how a stopped
+    /// agent is told there is new work — so writing it when nothing changed
+    /// starts a process for nothing. It was written on every refresh and every
+    /// capacity reading, so a disk being written to relaunched the agent every
+    /// few seconds, forever. See `saveRecords`.
+    @ObservationIgnored var lastWrittenRecords: Data?
     /// Every disk DiskBop knows about.
     ///
     /// Written by discovery, by an opened map, and by the sample data the

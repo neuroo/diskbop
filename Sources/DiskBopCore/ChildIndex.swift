@@ -62,8 +62,13 @@ public struct ChildIndex: Sendable {
     /// How many nodes this map accounts for, which is what tells it apart from
     /// a map belonging to some other state of the index.
     private var nodeCount: Int
+    /// Which index this map was built from. See `Inventory.generation`: the
+    /// node count alone cannot tell two scans of an unchanged tree apart, and
+    /// being wrong about that costs somebody their files.
+    private let generation: UInt64
 
     public init(_ inventory: Inventory) {
+        generation = inventory.generation
         let count = inventory.count
         start = [Int32](repeating: 0, count: count + 1)
         items = [Int32](repeating: 0, count: max(count - 1, 0))
@@ -130,7 +135,9 @@ public struct ChildIndex: Sendable {
     /// node numbers that have moved, and reading it would hand somebody the
     /// wrong folder's contents. One comparison, so a refresh can simply refuse
     /// a map it was handed in error and build its own.
-    func accounts(for inventory: Inventory) -> Bool { nodeCount == inventory.count }
+    func accounts(for inventory: Inventory) -> Bool {
+        generation == inventory.generation && nodeCount == inventory.count
+    }
 
     /// Records that `owner` has gained `child`, which the refresh calls for
     /// every node it appends.

@@ -227,7 +227,39 @@ struct ScannerTests {
         let options = ScanOptions(workerCount: 2, maximumEntries: 100)
         let result = try DirectoryScanner.scan(root: fixture.root, options: options).get()
         #expect(result.reachedEntryLimit)
-        #expect(!result.inventory.isCompletelyCovered || result.reachedEntryLimit)
+
+        // The second half of this used to read `|| result.reachedEntryLimit`,
+        // which the line above had just asserted true — so it passed whatever
+        // coverage said, and coverage said the partial index was complete.
+        #expect(!result.inventory.isCompletelyCovered)
+        #expect(result.inventory.flags(of: 0).contains(.stoppedEarly))
+
+        // And a scan that was not stopped says the opposite, or the assertion
+        // above would pass on an index that always claims to be partial.
+        let whole = try DirectoryScanner.scan(root: fixture.root).get()
+        #expect(!whole.reachedEntryLimit)
+        #expect(whole.inventory.isCompletelyCovered)
+
+        // Stopping at the limit cancels the token, which is how the walk is
+        // stopped — so the one thing a caller must not do is read that flag
+        // alone and throw the index away. Both the app and the agent did.
+        #expect(result.wasCancelled)
+        #expect(result.isUsable)
+        #expect(whole.isUsable)
+    }
+
+    @Test("a scan somebody cancelled has nothing worth keeping")
+    func cancelledScanIsNotUsable() throws {
+        var fixture = try FixtureTree(name: "limit-cancel")
+        defer { fixture.remove() }
+        try fixture.grow(directories: 8, filesPerDirectory: 20, bytes: 32)
+
+        let token = ScanToken()
+        token.cancel()
+        let result = try DirectoryScanner.scan(root: fixture.root, token: token).get()
+        #expect(result.wasCancelled)
+        #expect(!result.reachedEntryLimit)
+        #expect(!result.isUsable)
     }
 
     @Test("a folder's path contains the paths of what is in it")

@@ -155,11 +155,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationWillTerminate(_ notification: Notification) {
         // The one moment an index is always worth writing: it exists to make
-        // the next launch fast, and there may not be another chance.
-        for disk in model.disks where disk.inventory != nil {
-            Task { await model.saveIndex(for: disk, force: true) }
-        }
-        model.saveRecords()
+        // the next launch fast, and there may not be another chance. It has to
+        // happen before this function returns — see `saveIndexesNow`.
+        model.saveIndexesNow()
         model.stop()
     }
 

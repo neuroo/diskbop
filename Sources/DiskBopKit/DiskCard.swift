@@ -27,6 +27,13 @@ struct DiskCard: View {
     var onBop: (() -> Void)?
 
     @State private var isHovering = false
+    /// "Most of it: Downloads, +20 GiB this week", worked out off the body.
+    ///
+    /// `AppModel.attribution(for:)` lists a directory and reads up to eight
+    /// snapshot files. It was called from inside this card's view builder, so
+    /// a card for a filling disk did all of that on every redraw — including
+    /// every frame of the pointer moving across it.
+    @State private var attribution: WeatherAttribution.Attribution?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -73,6 +80,10 @@ struct DiskCard: View {
                 .padding(.top, 14)
         }
         .padding(20)
+        // The forecast only moves when a new capacity reading arrives, so that
+        // is what this follows. Nothing here touches the filesystem again
+        // until it does.
+        .task(id: attributionKey) { attribution = model.attribution(for: disk) }
         .background {
             CardBackground()
             CardHighlight(isHovering: isHovering, isFocused: isFocused)
@@ -167,8 +178,7 @@ struct DiskCard: View {
     /// One line, in words, with the symbol carrying no meaning on its own —
     /// and a second saying what is doing the filling, when one folder is.
     private func weather(_ sentence: String) -> some View {
-        let attribution = model.attribution(for: disk)
-        return VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 if let symbol = disk.weather.band.symbolName {
                     Image(systemName: symbol)
@@ -192,6 +202,12 @@ struct DiskCard: View {
                     .help(attribution.path ?? attribution.name ?? "")
             }
         }
+    }
+
+    /// What the attribution depends on: which way the disk is going, and the
+    /// reading that said so.
+    private var attributionKey: String {
+        "\(disk.weather.band.rawValue)-\(disk.capacity?.readAt.timeIntervalSince1970 ?? 0)"
     }
 
     // MARK: - Status

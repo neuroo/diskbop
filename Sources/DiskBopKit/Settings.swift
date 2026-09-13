@@ -130,8 +130,14 @@ final class Settings {
     private let defaults: UserDefaults
 
     /// A settings store of its own, for tests and previews.
+    ///
+    /// In memory, and deliberately. This used to be `UserDefaults(suiteName:)`
+    /// with a fresh UUID — unique so that tests could not see each other's
+    /// settings, which was the right instinct and the wrong mechanism: a suite
+    /// is a file, the first `set` writes it into `~/Library/Preferences`, and
+    /// nothing ever took it away again. One machine had 822 of them.
     static func temporary() -> Settings {
-        Settings(defaults: UserDefaults(suiteName: "diskbop.\(UUID().uuidString)") ?? .standard)
+        Settings(defaults: InMemoryDefaults())
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -168,4 +174,50 @@ final class Settings {
         notifiesWhenFillingFast = defaults.bool(forKey: Key.notifiesWhenFillingFast)
         keepsIndexingWhileClosed = defaults.bool(forKey: Key.keepsIndexingWhileClosed)
     }
+}
+
+/// A defaults store that exists only for as long as something is holding it.
+///
+/// `UserDefaults` is the right shape for `Settings` to talk to and the wrong
+/// thing for a test to be given, because every suite is a file on somebody's
+/// Mac. Overriding the six methods `Settings` actually uses is enough, and
+/// they are overridden rather than left to the superclass on purpose: which of
+/// `bool(forKey:)` and friends route through `object(forKey:)` internally is
+/// not documented, and a store that answered half from a dictionary and half
+/// from the real defaults would be worse than either.
+final class InMemoryDefaults: UserDefaults {
+
+    private var stored: [String: Any] = [:]
+    private var registered: [String: Any] = [:]
+
+    // `init(suiteName:)` is the only designated initialiser, and it returns
+    // nil only for a name that is not allowed to be a suite — a bundle
+    // identifier, or the global domain. `nil` means "the default search list",
+    // which is documented to always succeed, and nothing here reads through to
+    // it anyway.
+    // swiftlint:disable:next force_unwrapping
+    init() { super.init(suiteName: nil)! }
+
+    @available(*, unavailable)
+    override init?(suiteName: String?) { fatalError("use init()") }
+
+    private func value(_ key: String) -> Any? { stored[key] ?? registered[key] }
+
+    override func set(_ value: Any?, forKey key: String) { stored[key] = value }
+    override func removeObject(forKey key: String) { stored.removeValue(forKey: key) }
+    override func object(forKey key: String) -> Any? { value(key) }
+    override func register(defaults: [String: Any]) {
+        registered.merge(defaults) { _, new in new }
+    }
+
+    override func bool(forKey key: String) -> Bool { value(key) as? Bool ?? false }
+    override func integer(forKey key: String) -> Int {
+        if let exact = value(key) as? Int { return exact }
+        return (value(key) as? NSNumber)?.intValue ?? 0
+    }
+    override func double(forKey key: String) -> Double {
+        if let exact = value(key) as? Double { return exact }
+        return (value(key) as? NSNumber)?.doubleValue ?? 0
+    }
+    override func string(forKey key: String) -> String? { value(key) as? String }
 }

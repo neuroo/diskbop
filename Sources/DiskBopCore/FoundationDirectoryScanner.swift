@@ -105,7 +105,9 @@ public enum FoundationDirectoryScanner {
 
         let deviceID = (try? FileManager.default.attributesOfItem(atPath: path)[.systemNumber]) as? Int32
         return .success(ScanResult(
-            inventory: storage.finish(root: root, deviceID: deviceID ?? 0),
+            inventory: Inventory.finished(
+                storage, root: root, deviceID: deviceID ?? 0, stoppedEarly: reachedLimit
+            ),
             statistics: statistics,
             wasCancelled: token.isCancelled,
             reachedEntryLimit: reachedLimit

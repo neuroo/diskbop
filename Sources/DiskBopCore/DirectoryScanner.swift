@@ -77,7 +77,9 @@ public enum DirectoryScanner {
         statistics.duration = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
 
         return .success(ScanResult(
-            inventory: storage.finish(root: root, deviceID: rootDevice),
+            inventory: Inventory.finished(
+                storage, root: root, deviceID: rootDevice, stoppedEarly: assembly.reachedEntryLimit
+            ),
             statistics: statistics,
             wasCancelled: token.isCancelled,
             reachedEntryLimit: assembly.reachedEntryLimit

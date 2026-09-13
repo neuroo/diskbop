@@ -149,7 +149,7 @@ extension ScreenshotTests {
         try renderBoth(
             ReviewSheet(model: model, disk: disk),
             size: CGSize(width: 620, height: 560),
-            named: "14-review"
+            named: "27-review"
         )
     }
 }

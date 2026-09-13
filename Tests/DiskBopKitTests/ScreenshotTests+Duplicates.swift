@@ -20,36 +20,36 @@ extension ScreenshotTests {
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
 
-        // A report as a real pass would leave it: one set of three copies
-        // worth removing, and one that is a clone and worth nothing. Files,
-        // because that is what this screen compares.
-        let children = ChildIndex(inventory)
-        var files: [Int32] = []
-        var stack: [Int32] = [0]
-        while let node = stack.popLast() {
-            for child in children.children(of: node) {
-                if inventory.isDirectory(Int(child)) {
-                    stack.append(child)
-                } else {
-                    files.append(child)
-                }
-            }
+        // **Files that could plausibly be the same file.** This used to take
+        // the three largest in the tree, which put a `.zip` and two `.mov`s in
+        // one group as byte-identical — nonsense on the one screen whose whole
+        // job is to be believed, and the picture the README shows.
+        //
+        // The sample tree has the real shapes in it: the same installer left
+        // in two folders, and what Finder's Duplicate makes.
+        func nodes(named name: String) -> [Int32] {
+            (1..<inventory.count)
+                .filter { inventory.name(of: $0) == name }
+                .map(Int32.init)
         }
-        files.sort { inventory.allocatedSize[Int($0)] > inventory.allocatedSize[Int($1)] }
-        let nodes = files
+        // Two folders, one installer left in each.
+        let installers = nodes(named: "Xcode 15 installer.dmg")
+        #expect(installers.count == 2, "the sample tree needs the installer in two places")
+        let copies = nodes(named: "Client archive 2023.zip")
+            + nodes(named: "Client archive 2023 copy.zip")
+        #expect(copies.count == 2, "the sample tree needs a Finder duplicate")
+
         var report = Duplicates.Report()
-        report.filesRead = 6
-        report.bytesRead = 4_200_000_000
+        report.filesRead = 4
+        report.bytesRead = 8_680_000_000
         report.groups = [
+            Duplicates.Group(nodes: installers, bytes: 1_240_000_000, sharingStorage: []),
+            // The second name carries no storage of its own, so removing it
+            // frees nothing at all.
             Duplicates.Group(
-                nodes: Array(nodes.prefix(3)),
-                bytes: 1_240_000_000,
-                sharingStorage: []
-            ),
-            Duplicates.Group(
-                nodes: Array(nodes.dropFirst(3).prefix(2)),
-                bytes: 610_000_000,
-                sharingStorage: [nodes.dropFirst(4).first ?? 0]
+                nodes: copies,
+                bytes: 3_100_000_000,
+                sharingStorage: [copies[1]]
             ),
         ]
         disk.duplicates = report

@@ -177,6 +177,10 @@ enum SampleDisks {
         ]),
         .folder("Archives", [
             .file("Client archive 2023.zip", 3_100_000_000, daysAgo: 780),
+            // What Finder's Duplicate makes: the same bytes under a second
+            // name, so removing one frees nothing while the other is there.
+            // The Duplicates screen exists to say that out loud.
+            .file("Client archive 2023 copy.zip", 3_100_000_000, daysAgo: 780),
             .file("Renders 2022.tar.gz", 420_000_000, daysAgo: 900),
             // The same size as the one in Installers, which is what makes a
             // pair worth reading rather than worth assuming.

@@ -94,28 +94,9 @@ extension AppModel {
             disk.filesUpdatedAt = agent.entry(for: disk.identity)?.indexWrittenAt ?? Date()
             if let capacity = agent.entry(for: disk.identity)?.capacity { disk.capacity = capacity }
             guard selectedDisk === disk else { continue }
-            restoreAgentLocation(here, in: disk)
+            restoreLocation(here, in: disk)
             runQuery()
         }
-    }
-
-    /// Puts us back in the folder we were in. Node numbers do not survive a
-    /// compaction, and the agent compacts, so where somebody is standing is
-    /// re-found by path — and the root is the honest answer when the folder is
-    /// simply gone.
-    private func restoreAgentLocation(_ path: String?, in disk: Disk) {
-        guard query.scope != 0, let path, let inventory = disk.inventory else {
-            query.scope = 0
-            return
-        }
-        let index = disk.childIndex ?? ChildIndex(inventory)
-        disk.childIndex = index
-        guard let node = index.node(for: path, in: inventory),
-              InventoryQuery.isNavigable(node, in: inventory) else {
-            query.scope = 0
-            return
-        }
-        query.scope = node
     }
 
     // MARK: - The switch

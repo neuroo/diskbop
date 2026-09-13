@@ -17,12 +17,16 @@ public enum IndexUpkeep {
 
     /// How long changed directories are collected before they are acted on.
     ///
-    /// Longer on a big disk, on purpose. Every refresh pays for one full pass
-    /// over the parent column to build the map that lets it walk down — about
-    /// 8 ms at a million entries and 26 ms at three million — whatever the
-    /// change was. Waiting a little longer folds a dozen bursts into one and
-    /// divides that cost by a dozen, and nobody perceives the difference
-    /// between a folder total updating in half a second and in two.
+    /// Longer on a big disk, on purpose — though no longer for the reason it
+    /// was written for. A refresh used to rebuild the whole parent-to-children
+    /// map before it could do anything, and folding a dozen bursts into one
+    /// divided that by a dozen; the map is patched as the refresh appends now,
+    /// and the floor of that cost is gone.
+    ///
+    /// What is left still scales: every refresh reads each dirty directory,
+    /// carries deltas to the root, and hands the window a new answer to draw.
+    /// A busy tree produces those in bursts, and nobody perceives the
+    /// difference between a folder total updating in half a second and in two.
     public static func debounce(forEntries entries: Int) -> Duration {
         .milliseconds(min(2000, max(400, entries / 1600)))
     }

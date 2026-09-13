@@ -104,7 +104,7 @@ public enum DirectoryScanner {
         progress: (@Sendable (ScanProgress) -> Void)?
     ) -> Assembly {
         var assembly = Assembly()
-        var lastReport = DispatchTime.now()
+        var reporter = ProgressReporter(progress)
         var lastDirectory = ""
 
         while let batches = pipeline.takeResults() {
@@ -135,21 +135,7 @@ public enum DirectoryScanner {
             }
             pipeline.finishAssembling(pushing: discovered)
 
-            if let progress {
-                let now = DispatchTime.now()
-                let elapsed = now.uptimeNanoseconds - lastReport.uptimeNanoseconds
-                // Eight reports a second is enough to look alive and few
-                // enough that the UI never becomes the bottleneck.
-                if elapsed > 125_000_000 {
-                    lastReport = now
-                    progress(ScanProgress(
-                        entries: storage.count - 1,
-                        directories: storage.directoryCount,
-                        allocatedBytes: storage.allocatedSoFar,
-                        currentDirectory: lastDirectory
-                    ))
-                }
-            }
+            reporter.report(storage, directory: lastDirectory)
         }
         return assembly
     }

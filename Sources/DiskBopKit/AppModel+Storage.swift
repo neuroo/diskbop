@@ -114,7 +114,7 @@ extension AppModel {
               let inventory = disk.inventory,
               let url = AppSupport.indexFile(for: disk.identity.rawValue) else { return }
         if !force, let last = disk.indexSavedAt,
-           Date().timeIntervalSince(last) < Self.indexSaveInterval {
+           Date().timeIntervalSince(last) < IndexUpkeep.indexSaveInterval {
             return
         }
         disk.indexSavedAt = Date()
@@ -151,8 +151,6 @@ extension AppModel {
             disk.indexSavedAt = Date()
         }
     }
-
-    private static let indexSaveInterval: TimeInterval = 60
 
     /// Brings back what each disk remembered: its capacity log, and from it
     /// the weather, so a card is not blank for five minutes after launch.

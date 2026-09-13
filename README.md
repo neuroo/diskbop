@@ -129,7 +129,7 @@ Everything after the first scan is faster still:
 
 | | |
 | --- | --- |
-| Refresh after 1,000 files change in one folder | **8.2 ms** (against 46 ms to rescan the tree) |
+| A thousand files appearing in one folder | **8.2 ms** to refresh, against 46 ms to rescan the tree |
 | The parent-to-children map a refresh needs, at 3M entries | **0.03 ms**, patched — against 23 ms to rebuild it |
 | Reopening a disk with a million entries indexed | **20.6 ms** to load, 57 MB on disk |
 | Filtering a million entries by age and size | **2.6 ms** |

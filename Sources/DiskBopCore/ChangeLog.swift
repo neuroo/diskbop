@@ -65,7 +65,6 @@ public struct FileChange: Sendable, Equatable, Identifiable {
     }
 
     /// "gone since Thu 3:12 pm", with the range it could fall in on hover.
-
     public var noticedPhrase: String {
         noticedAt.formatted(.dateTime.weekday(.abbreviated).hour().minute())
     }

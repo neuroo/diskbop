@@ -18,14 +18,28 @@ concurrency:
 jobs:
   lint:
     name: Lint
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # Pinned for the same reason the actions are: `brew install swiftlint`
+      # takes whatever was released this morning, and a new rule turns
+      # `--strict` red on a pull request that changed nothing. The version is
+      # the one thing a lint gate must not decide for itself.
       - name: Install SwiftLint
-        run: command -v swiftlint || brew install swiftlint
+        env:
+          SWIFTLINT_VERSION: "0.65.1"
+        run: |
+          set -euo pipefail
+          if [ "$(swiftlint version 2>/dev/null)" != "$SWIFTLINT_VERSION" ]; then
+            curl -fsSL -o /tmp/swiftlint.zip \
+              "https://github.com/realm/SwiftLint/releases/download/$SWIFTLINT_VERSION/portable_swiftlint.zip"
+            unzip -q -o /tmp/swiftlint.zip -d /tmp/swiftlint
+            sudo install /tmp/swiftlint/swiftlint /usr/local/bin/swiftlint
+          fi
+          swiftlint version
 
       - name: Lint
         run: swiftlint lint --strict
@@ -39,7 +53,7 @@ jobs:
 
   test:
     name: Test
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,7 +79,7 @@ jobs:
 
   screens:
     name: Render the screens
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,7 +99,7 @@ jobs:
 
   app:
     name: Build app
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

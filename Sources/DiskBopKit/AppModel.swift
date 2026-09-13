@@ -16,7 +16,7 @@ import DiskBopCore
 @Observable
 final class AppModel {
 
-    /// The three ways of looking at one disk.
+    /// The five ways of looking at one disk.
     enum DiskTab: String, Hashable, CaseIterable {
         case files
         case changes
@@ -68,7 +68,7 @@ final class AppModel {
     /// The folders between the scanned root and where we are now, root first.
     /// One entry means we are at the root.
     private(set) var trail: [Int32] = [0]
-    /// Which of a disk's three screens is showing. The browsing location is
+    /// Which of a disk's screens is showing. The browsing location is
     /// shared between them, so opening a folder in Files and switching to
     /// Changes shows that folder's changes.
     var tab: DiskTab = .files
@@ -193,10 +193,9 @@ final class AppModel {
         // replaced rather than left at the old rate.
         capacityTimer?.invalidate()
         capacityTimer = nil
-        let wanted = disks.contains { $0.isWatching && $0.volume.connection == .internalDisk }
-        guard wanted else {
-            capacityTimer?.invalidate()
-            capacityTimer = nil
+        // Nothing to check means no timer at all, so the app makes no
+        // wake-ups of its own.
+        guard disks.contains(where: { $0.isWatching && $0.volume.connection == .internalDisk }) else {
             return
         }
         let interval = settings.capacityInterval

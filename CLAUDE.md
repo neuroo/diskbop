@@ -7,7 +7,7 @@ dependencies.
 ## Commands
 
 ```bash
-swift test                                    # the suite, ~0.6s
+swift test                                    # the suite, ~7s
 swift test -c release                         # release mode, where the scanner ships
 swiftlint lint --strict                       # must be zero before committing
 Scripts/build-app.sh                          # dist/DiskBop.app, arm64, ad-hoc signed
@@ -96,8 +96,9 @@ and that directory is reported unreadable instead of parsed as nonsense.
 
 Measured on an M1 Max, macOS 26.6, internal APFS SSD, warm, 100,563 entries,
 best of three: **2.15M entries/s** with four workers, against **94k/s** for a
-tuned `FileManager` enumerator. Refresh after a thousand files change in one
-folder: **2.8 ms**, against 50 ms to rescan. A million-entry index loads in
+tuned `FileManager` enumerator. A thousand files
+appearing in one folder is an **8.2 ms** refresh, against 46 ms to rescan the
+tree. A million-entry index loads in
 **20.6 ms**, filters in **2.6 ms** and searches its names in **5.1 ms**.
 
 What makes that true, in the order it matters:
@@ -754,6 +755,11 @@ README a machine can check.
 - **Pin every GitHub Action to a full commit SHA**, with the version as a
   trailing comment. A tag is mutable and a moving `uses:` is a supply-chain
   hole.
+- **And pin what the actions install.** The runner image is `macos-15` rather
+  than `macos-latest`, and SwiftLint is downloaded at a named version rather
+  than whatever `brew install` has this morning — otherwise a SwiftLint release
+  turns `--strict` red on a pull request that changed nothing, which is a lint
+  gate deciding for itself what the rules are. Raise both deliberately.
 - Workflows are least-privilege (`contents: read`) and check out with
   `persist-credentials: false`.
 

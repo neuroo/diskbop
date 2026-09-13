@@ -352,12 +352,22 @@ extension AppModel {
     /// deleted while we were standing in it. Re-finding it by path covers all
     /// three, and falling back to the root is the honest answer when the
     /// folder is simply not there any more.
-    private func restoreLocation(_ path: String?, in disk: Disk) {
+    /// Re-finds where somebody was standing, by path.
+    ///
+    /// Node numbers do not survive a rescan and compaction renumbers
+    /// everything, so the folder somebody had open is looked up again by name.
+    /// Falling back to the root is the honest answer when it is simply gone.
+    ///
+    /// Used after a refresh and after adopting the agent's index, which had a
+    /// second copy of this that differed in one line — it kept the map it
+    /// built, and this one threw it away.
+    func restoreLocation(_ path: String?, in disk: Disk) {
         guard query.scope != 0, let path, let inventory = disk.inventory else {
             query.scope = 0
             return
         }
         let index = disk.childIndex ?? ChildIndex(inventory)
+        disk.childIndex = index
         guard let node = index.node(for: path, in: inventory),
               InventoryQuery.isNavigable(node, in: inventory) else {
             query.scope = 0

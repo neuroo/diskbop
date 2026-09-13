@@ -19,10 +19,39 @@ public struct FixtureTree {
     public private(set) var unreadableDirectories: [String] = []
 
     public init(name: String = "fixture") throws {
-        root = FileManager.default.temporaryDirectory
+        let folder = FileManager.default.temporaryDirectory
             .appending(path: "diskbop-tests", directoryHint: .isDirectory)
-            .appending(path: "\(name)-\(UUID().uuidString)", directoryHint: .isDirectory)
+        Self.sweepStaleTrees(in: folder)
+        root = folder.appending(path: "\(name)-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    /// Removes trees an earlier run left behind.
+    ///
+    /// Every fixture removes itself in a `defer`, which covers a test that
+    /// fails and not one that traps or is killed — and a crash is exactly when
+    /// a fixture is most likely to be large. Ten megabytes of them had built
+    /// up on one machine. An hour is long enough that nothing a concurrent run
+    /// is using can be caught by this.
+    private static func sweepStaleTrees(in folder: URL) {
+        let manager = FileManager.default
+        guard let trees = try? manager.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for tree in trees {
+            let modified = try? tree.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate
+            guard let modified, modified < cutoff else { continue }
+            // A tree with an unreadable folder in it cannot be deleted until
+            // that folder is opened up, the same way `remove` does it.
+            if let walker = manager.enumerator(at: tree, includingPropertiesForKeys: nil) {
+                for case let url as URL in walker {
+                    chmod(url.path(percentEncoded: false), 0o755)
+                }
+            }
+            try? manager.removeItem(at: tree)
+        }
     }
 
     public func remove() {

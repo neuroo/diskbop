@@ -5,7 +5,6 @@
 
 import Foundation
 import Testing
-@testable import DiskBopCore
 @testable import DiskBopKit
 
 @MainActor

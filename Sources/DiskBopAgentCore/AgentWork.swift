@@ -80,11 +80,10 @@ enum AgentWork {
 
     /// Nobody asked for any of this, so all of it runs under everything that
     /// anyone did ask for.
+    /// Everything the agent does runs at background priority: it works when
+    /// nobody asked it to, so it must never compete with the person using the
+    /// Mac.
     private static func run(named name: String, _ body: @escaping @Sendable () -> Void) {
-        let thread = Thread(block: body)
-        thread.name = "info.neuroo.DiskBopAgent.\(name)"
-        thread.qualityOfService = .background
-        thread.stackSize = 512 * 1024
-        thread.start()
+        ScanThread.start(name, quality: .background, body)
     }
 }

@@ -3,8 +3,6 @@
 //  DiskBopCore
 //
 
-import Foundation
-
 /// What an index says it has and has not seen.
 ///
 /// **Coverage is never overstated** is one of the invariants, and keeping it

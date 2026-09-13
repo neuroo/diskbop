@@ -11,11 +11,14 @@ import DiskBopFixtures
 @Suite("Cautions")
 struct CautionTests {
 
-    private func inventory(_ build: (inout FixtureTree) throws -> Void) throws -> (Inventory, FixtureTree) {
-        var fixture = try FixtureTree(name: "cautions")
+    /// A scanned tree, and the fixture to take away afterwards.
+    private func tree(
+        _ name: String,
+        _ build: (inout FixtureTree) throws -> Void
+    ) throws -> (inventory: Inventory, fixture: FixtureTree) {
+        var fixture = try FixtureTree(name: name)
         try build(&fixture)
-        let inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
-        return (inventory, fixture)
+        return (try DirectoryScanner.scan(root: fixture.root).get().inventory, fixture)
     }
 
     private func node(_ path: String, in inventory: Inventory) throws -> Int {
@@ -29,11 +32,10 @@ struct CautionTests {
     /// the one thing that has to be said before a folder moves.
     @Test("a folder says what goes with it")
     func folderSaysWhatItTakes() throws {
-        var (inventory, fixture) = try inventory { fixture in
+        let (inventory, fixture) = try tree("cautions") { fixture in
             for index in 0..<5 { try fixture.file("Papers/paper-\(index).pdf", bytes: 4_096) }
         }
         defer { fixture.remove() }
-        _ = inventory
 
         let cautions = Cautions.about(try node("Papers", in: inventory), in: inventory)
         let said = cautions.map(\.text).joined(separator: " ")
@@ -60,11 +62,10 @@ struct CautionTests {
     /// the row says that.
     @Test("an app says that moving it uninstalls it")
     func appSaysItUninstalls() throws {
-        var (inventory, fixture) = try inventory { fixture in
+        let (inventory, fixture) = try tree("cautions") { fixture in
             try fixture.file("Thing.app/Contents/MacOS/Thing", bytes: 40_960)
         }
         defer { fixture.remove() }
-        _ = inventory
 
         let cautions = Cautions.about(try node("Thing.app", in: inventory), in: inventory)
         #expect(cautions.contains { $0.text.lowercased().contains("uninstall") })
@@ -73,11 +74,10 @@ struct CautionTests {
 
     @Test("a photo library says to check for another copy first")
     func libraryAsksForAnotherCopy() throws {
-        var (inventory, fixture) = try inventory { fixture in
+        let (inventory, fixture) = try tree("cautions") { fixture in
             try fixture.file("Pictures.photoslibrary/database/x.db", bytes: 8_192)
         }
         defer { fixture.remove() }
-        _ = inventory
 
         let said = Cautions.about(try node("Pictures.photoslibrary", in: inventory), in: inventory)
             .map(\.text).joined(separator: " ")
@@ -109,7 +109,7 @@ struct CautionTests {
     /// number beside it is not space that comes back.
     @Test("an iCloud-only file says moving it frees nothing")
     func cloudOnlyFreesNothing() throws {
-        var storage = InventoryStorage()
+        let storage = InventoryStorage()
         storage.appendRoot(name: "Root")
         var batch = DirectoryBatch(
             node: 0, insidePackage: false, handle: nil, nameBytes: [], entries: [], errorCode: 0
@@ -136,11 +136,10 @@ struct CautionTests {
 
     @Test("a node that is not there says nothing rather than crashing")
     func outOfRangeIsSilent() throws {
-        var (inventory, fixture) = try inventory { fixture in
+        let (inventory, fixture) = try tree("cautions") { fixture in
             try fixture.file("a.bin", bytes: 16)
         }
         defer { fixture.remove() }
-        _ = inventory
         #expect(Cautions.about(-1, in: inventory).isEmpty)
         #expect(Cautions.about(inventory.count, in: inventory).isEmpty)
         #expect(Cautions.about(999_999, in: inventory).isEmpty)

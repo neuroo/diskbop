@@ -3,7 +3,11 @@
 //  DiskBopCoreTests
 //
 
-import Foundation
+// ENOTSUP and friends. The analyzer does not see a C constant's origin the
+// way it sees a function call, so it reads this import as unused — removing it
+// does not compile.
+// swiftlint:disable:next unused_import
+import Darwin
 import Testing
 import DiskBopFixtures
 @testable import DiskBopCore

@@ -132,10 +132,6 @@ enum ScanService {
         quality: QualityOfService = .utility,
         _ body: @escaping @Sendable () -> Void
     ) {
-        let thread = Thread(block: body)
-        thread.name = "info.neuroo.DiskBop.\(name)"
-        thread.qualityOfService = quality
-        thread.stackSize = 512 * 1024
-        thread.start()
+        ScanThread.start(name, quality: quality, body)
     }
 }

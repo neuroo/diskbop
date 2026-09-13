@@ -3,8 +3,6 @@
 //  DiskBopCore
 //
 
-import Foundation
-
 /// Which entries share their bytes with which.
 ///
 /// `Inventory.sharingStorage(with:)` walks the whole index to answer for one

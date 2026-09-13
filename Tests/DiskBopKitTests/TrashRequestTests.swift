@@ -23,11 +23,6 @@ struct TrashRequestTests {
         ModelFixtures.mountedDisk(at: root, name: name)
     }
 
-    @MainActor
-    private func showing(_ disk: Disk, in model: AppModel) {
-        ModelFixtures.showing(disk, in: model)
-    }
-
     /// A question about one disk's files has no answer on another's. Asking,
     /// switching disks and then confirming used to move the right files and
     /// book the removal against the wrong index — two disks wrong from one

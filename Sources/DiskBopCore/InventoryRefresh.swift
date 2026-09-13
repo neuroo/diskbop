@@ -337,7 +337,7 @@ public enum InventoryRefresh {
         in inventory: inout Inventory,
         context: Context
     ) {
-        let scanned = DirectoryScanner.scan(root: inventory.url(of: index), options: context.options)
+        let scanned = Scan.run(root: inventory.url(of: index), options: context.options)
         guard case .success(let subtree) = scanned else {
             carry(Delta(descendants: 1), from: Int(node), in: &inventory, context: context)
             return

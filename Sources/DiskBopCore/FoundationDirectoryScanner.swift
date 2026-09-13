@@ -44,9 +44,9 @@ public enum FoundationDirectoryScanner {
     ) -> Result<ScanResult, ScanFailure> {
         let started = DispatchTime.now()
         let path = root.path(percentEncoded: false)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
+        var rootIsFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &rootIsFolder),
+              rootIsFolder.boolValue else {
             return .failure(ScanFailure(path: path, errorCode: ENOTDIR))
         }
 
@@ -63,8 +63,7 @@ public enum FoundationDirectoryScanner {
         }
 
         let rootVolume = try? root.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
-        // stack[depth] is the node that entries at depth + 1 belong to.
-        var stack: [Int32] = [0]
+        var frontier = Frontier()
         var statistics = ScanStatistics()
         var reachedLimit = false
         var reporter = ProgressReporter(progress)
@@ -77,23 +76,22 @@ public enum FoundationDirectoryScanner {
             }
             let level = enumerator.level
             guard level >= 1 else { continue }
-            while stack.count > level { stack.removeLast() }
+            frontier.descend(to: level)
             guard let values = try? url.resourceValues(forKeys: Set(keys)) else {
                 enumerator.skipDescendants()
                 continue
             }
-            let isDirectory = values.isDirectory == true
             // Only a directory can be a mount point, so only a directory pays
             // for the volume check.
-            if isDirectory, !crossable(url, rootVolume: rootVolume, options: options) {
+            if isDirectory(values), !crossable(url, rootVolume: rootVolume, options: options) {
                 enumerator.skipDescendants()
                 continue
             }
 
-            let node = append(url, values, parent: stack[level - 1], to: storage)
-            if isDirectory {
+            let node = append(url, values, at: frontier, options: options, to: storage)
+            if isDirectory(values) {
                 statistics.directories += 1
-                stack.append(node)
+                frontier.enter(node, named: url.lastPathComponent)
             }
             reporter.report(storage, directory: url.lastPathComponent)
         }
@@ -128,10 +126,38 @@ public enum FoundationDirectoryScanner {
         return volume.isEqual(rootVolume)
     }
 
+    /// Where the walk is: the node each level belongs to, and whether that
+    /// level is inside a package.
+    ///
+    /// The bulk engine carries both down its frontier. This engine carried
+    /// only the first, so everything it produced said "not inside a package"
+    /// and the agreement test compared a field that was constant on one side.
+    private struct Frontier {
+        private var nodes: [Int32] = [0]
+        private var insidePackage: [Bool] = [false]
+
+        var parent: Int32 { nodes[nodes.count - 1] }
+        var isInsidePackage: Bool { insidePackage[insidePackage.count - 1] }
+
+        mutating func descend(to level: Int) {
+            while nodes.count > level {
+                nodes.removeLast()
+                insidePackage.removeLast()
+            }
+        }
+
+        mutating func enter(_ node: Int32, named name: String) {
+            let wasInside = isInsidePackage
+            nodes.append(node)
+            insidePackage.append(wasInside || FileKindTable.isPackage(directoryName: name))
+        }
+    }
+
     private static func append(
         _ url: URL,
         _ values: URLResourceValues,
-        parent: Int32,
+        at frontier: Frontier,
+        options: ScanOptions,
         to storage: InventoryStorage
     ) -> Int32 {
         var flags = Inventory.Flags()
@@ -158,9 +184,24 @@ public enum FoundationDirectoryScanner {
         // measured at fifteen times the cost of the whole walk.
         if allocated == 0, logical > 0, isDataless(url) { flags.insert(.dataless) }
 
+        // The inode and how many names point at it, when the caller asked.
+        // Off by default, and that is not laziness: the published comparison
+        // against this engine has to be fair, and `lstat` per entry on a walk
+        // that is already twenty times slower would flatter the fast one.
+        // `ScannerTests.enginesAgree` turns it on, because hard-link
+        // accounting is an invariant with nothing else to check it against.
+        var fileID: UInt64 = 0
+        if options.wantsIdentity {
+            var info = stat()
+            if lstat(url.path(percentEncoded: false), &info) == 0 {
+                fileID = UInt64(info.st_ino)
+                if !isDirectory(values), info.st_nlink > 1 { flags.insert(.hardLinked) }
+            }
+        }
+
         var batch = DirectoryBatch(
-            node: parent,
-            insidePackage: false,
+            node: frontier.parent,
+            insidePackage: frontier.isInsidePackage,
             handle: nil,
             nameBytes: ContiguousArray(name.utf8),
             entries: [],
@@ -171,13 +212,17 @@ public enum FoundationDirectoryScanner {
             nameLength: UInt16(min(name.utf8.count, Int(UInt16.max))),
             flags: flags.rawValue,
             kind: kind.rawValue,
-            fileID: 0,
+            fileID: fileID,
             logicalSize: logical,
             allocatedSize: allocated,
             modified: modifiedSeconds(values.contentModificationDate)
         ))
         _ = storage.append(batch)
         return Int32(storage.count - 1)
+    }
+
+    private static func isDirectory(_ values: URLResourceValues) -> Bool {
+        values.isDirectory == true
     }
 
     private static func isDataless(_ url: URL) -> Bool {

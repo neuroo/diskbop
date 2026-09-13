@@ -24,7 +24,7 @@ enum ScanService {
         await withCheckedContinuation { continuation in
             run(named: "scan") {
                 continuation.resume(
-                    returning: DirectoryScanner.scan(
+                    returning: Scan.run(
                         root: root, options: options, token: token, progress: progress
                     )
                 )

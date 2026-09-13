@@ -55,7 +55,7 @@ enum AgentWork {
         await withCheckedContinuation { continuation in
             run(named: "scan") {
                 continuation.resume(
-                    returning: DirectoryScanner.scan(root: root, options: options, token: token)
+                    returning: Scan.run(root: root, options: options, token: token)
                 )
             }
         }

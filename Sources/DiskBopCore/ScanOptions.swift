@@ -45,6 +45,15 @@ public struct ScanOptions: Sendable {
     /// background priority so it yields to anything the user is doing, on this
     /// app or any other.
     public var isPassive = false
+    /// Whether a scan should find out each entry's inode and how many names
+    /// point at it.
+    ///
+    /// Only the reference engine reads this — the fast engine gets both out of
+    /// the syscall it is already making, for nothing. There it is an `lstat`
+    /// per entry, which is why it is asked for rather than assumed: the
+    /// published speed comparison against that engine has to stay fair, and
+    /// `ScannerTests.enginesAgree` is the one caller that wants it.
+    public var wantsIdentity = false
 
     public init(
         workerCount: Int = 4,

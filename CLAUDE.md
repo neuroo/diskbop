@@ -332,6 +332,26 @@ checked against (`ScannerTests.enginesAgree` requires the same tree from both),
 and it is the **fallback** for a filesystem that answers with a different
 attribute set than it was asked for.
 
+**Both of those were claims rather than code.** Nothing outside the tests ever
+called the reference engine, so a filesystem that did not answer the fast way
+produced a directory reported as unreadable — correctly, and for every
+directory on the disk. `Scan.run` is the entry point now, and everything that
+reads a disk for real goes through it: it runs the fast engine and re-reads
+with the reference one when a directory came back `ENOTSUP`, which is what the
+reader returns for an attribute set it did not ask for. One such directory is
+enough, because that is a fact about the filesystem rather than the folder.
+Call `DirectoryScanner` directly only when you mean specifically the fast
+engine — the benchmarks and the agreement test do.
+
+And the reference was checked on five fields out of nine. It never set
+`insidePackage` at all, so the agreement test compared a flag that was
+constant on one side; it had no file ids, so **"a second name for the same
+bytes is counted once" had nothing to check it against**. It carries a
+frontier like the fast engine now, and `ScanOptions.wantsIdentity` asks it for
+inodes and link counts — off by default and asked for by the agreement test
+alone, because the published speed comparison against this engine has to stay
+fair and that is an `lstat` an entry.
+
 Keeping the baseline honest matters. The first comparison had the enumerator at
 9.3k entries/s and the bulk engine looking 212× faster. `.isUbiquitousItemKey`
 was the reason — it asks the ubiquity service about every file and costs fifteen

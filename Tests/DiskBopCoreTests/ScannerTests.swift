@@ -15,6 +15,17 @@ struct ScannerTests {
     /// Every entry keyed by its path relative to the scanned root, which is
     /// what lets two engines be compared without depending on the order
     /// either of them happened to walk the tree.
+    /// What both engines are supposed to decide identically.
+    static let comparedFlags: [(Inventory.Flags, String)] = [
+        (.directory, "directory-ness"),
+        (.package, "package-ness"),
+        (.insidePackage, "being inside a package"),
+        (.symbolicLink, "being a symlink"),
+        (.hidden, "hiddenness"),
+        (.hardLinked, "having a second name"),
+        (.duplicateLink, "being the second name"),
+    ]
+
     static func entries(_ inventory: Inventory) -> [String: Entry] {
         var found: [String: Entry] = [:]
         for node in 1..<max(inventory.count, 1) {
@@ -23,7 +34,8 @@ struct ScannerTests {
                 allocated: inventory.allocatedSize[node],
                 modified: inventory.modified[node],
                 flags: inventory.flags(of: node),
-                kind: inventory.fileKind(of: node)
+                kind: inventory.fileKind(of: node),
+                fileID: inventory.fileID[node]
             )
         }
         return found
@@ -47,6 +59,7 @@ struct ScannerTests {
         var modified: Int32
         var flags: Inventory.Flags
         var kind: FileKind
+        var fileID: UInt64 = 0
     }
 
     static func scan(_ root: URL, workers: Int = 4) throws -> ScanResult {
@@ -86,9 +99,18 @@ struct ScannerTests {
         try fixture.directory("Photos.photoslibrary/database")
         try fixture.file("Photos.photoslibrary/database/index.sqlite", bytes: 60_000)
         try fixture.symbolicLink("shortcut.mov", to: "Media/holiday.mov")
+        // A second name for one set of bytes. "A second name for the same
+        // bytes is counted once" is an invariant, and until the reference
+        // engine learned about inodes there was nothing to check it against.
+        try fixture.file("Media/linked.mov", bytes: 300_000)
+        try fixture.hardLink("Media/linked-again.mov", to: "Media/linked.mov")
 
         let fast = try Self.scan(fixture.root, workers: workers).inventory
-        let reference = try FoundationDirectoryScanner.scan(root: fixture.root).get().inventory
+        var referenceOptions = ScanOptions()
+        referenceOptions.wantsIdentity = true
+        let reference = try FoundationDirectoryScanner.scan(
+            root: fixture.root, options: referenceOptions
+        ).get().inventory
 
         let fastEntries = Self.entries(fast)
         let referenceEntries = Self.entries(reference)
@@ -99,10 +121,18 @@ struct ScannerTests {
             #expect(entry.allocated == other.allocated, "allocated size of \(path)")
             #expect(entry.modified == other.modified, "modified date of \(path)")
             #expect(entry.kind == other.kind, "kind of \(path)")
-            #expect(
-                entry.flags.contains(.directory) == other.flags.contains(.directory),
-                "directory-ness of \(path)"
-            )
+            // Every flag both engines are supposed to decide, not just
+            // directory-ness. A package and what is inside one were never
+            // compared, and the reference engine was not setting the second
+            // one at all — so this agreed about a field that was always false
+            // on one side of it.
+            for (flag, what) in Self.comparedFlags {
+                #expect(
+                    entry.flags.contains(flag) == other.flags.contains(flag),
+                    "\(what) of \(path)"
+                )
+            }
+            #expect(entry.fileID == other.fileID, "file id of \(path)")
         }
         #expect(fast.totalAllocated == reference.totalAllocated)
         #expect(fast.count == reference.count)

@@ -119,13 +119,17 @@ extension AppModel {
               let inventory = disk.inventory, disk.includes(inventory),
               !isAgentKeeping(disk),
               let url = AppSupport.indexFile(for: disk.identity.rawValue) else { return }
-        if !force, let last = disk.indexSavedAt,
-           Date().timeIntervalSince(last) < IndexUpkeep.indexSaveInterval {
-            return
+        if !force, let last = disk.indexSavedAt {
+            let delay = IndexUpkeep.indexSaveInterval - Date().timeIntervalSince(last)
+            if delay > 0 {
+                if disk.lastSavedRevision != inventory.revision { scheduleIndexSave(for: disk, after: delay) }
+                return
+            }
         }
+        disk.cancelIndexSave()
         let scope = disk.scopeID
         guard let pending = await ScanService.prepareIndex(inventory, to: url),
-              disk.scopeID == scope, disk.volume.isMounted, !disk.volume.isEncrypted,
+              !Task.isCancelled, disk.scopeID == scope, disk.volume.isMounted, !disk.volume.isEncrypted,
               !isAgentKeeping(disk), disk.inventory?.revision == inventory.revision else { return }
         do {
             try pending.commit()
@@ -134,6 +138,22 @@ extension AppModel {
             saveRecords()
         } catch {
             disk.failure = "The index couldn’t be saved. You can still browse this scan."
+        }
+    }
+
+    /// Save a final quiet batch once. Do not retain a snapshot while waiting.
+    private func scheduleIndexSave(for disk: Disk, after delay: TimeInterval) {
+        guard disk.indexSaveTask == nil, disk.isWatching, !disk.arePausedFileUpdates else { return }
+        let scope = disk.scopeID
+        disk.indexSaveTask = Task { [weak self, weak disk] in
+            let wait = min(IndexUpkeep.indexSaveInterval, delay)
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            guard !Task.isCancelled, let self, let disk else { return }
+            disk.indexSaveTask = nil
+            guard disk.scopeID == scope, !underMemoryPressure, !disk.isEjecting,
+                  disks.contains(where: { $0 === disk }), disk.isWatching, !disk.arePausedFileUpdates,
+                  disk.lastSavedRevision != disk.inventory?.revision else { return }
+            await saveIndex(for: disk, force: true)
         }
     }
 

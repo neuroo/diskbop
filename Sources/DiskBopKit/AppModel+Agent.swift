@@ -68,6 +68,8 @@ extension AppModel {
         disk.replay = nil
         disk.watchID = UUID()
         disk.wantsReconciliation = false
+        disk.refreshPacing = IndexUpkeep.Pacing()
+        disk.cancelIndexSave()
         disk.watcher?.stop()
         disk.watcher = nil
         pendingChanges[disk.identity] = nil

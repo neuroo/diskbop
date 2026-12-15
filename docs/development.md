@@ -65,6 +65,12 @@ directory metadata in batches and stores names in packed bytes with numeric
 fields in columns. A child index supports folder navigation. Filesystem events
 refresh watched folders, with a new scan when changes are ambiguous.
 
+On busy disks, consecutive updates are grouped for up to ten seconds.
+If macOS repeatedly drops file events, the next automatic full scan waits
+according to the last scan’s size and duration, up to five minutes. A manual
+rescan skips this delay. Background writes are limited to one index per
+minute per disk, with a final save after a burst.
+
 To limit memory, choose **Settings → Scanning → Limits → Stop after** and
 rescan. Results can be partial. Under memory pressure the app pauses background
 file work and releases derived data. Critical pressure also stops running
@@ -85,6 +91,11 @@ substantial memory.
 Record the Mac, disk type, filesystem, item count, cache state and system
 load. Report first scans, refreshes and queries on an existing index
 separately. A fast filter says little about the time to read a disk.
+
+Use `Scripts/measure-idle.sh 60 DiskBop` to sample the running app, or
+substitute `DiskBopAgent` to sample the helper. Measure capacity-only watching
+separately from indexing a changing folder. The script converts Mach ticks
+using the host timebase and reports CPU usage as a percentage of one core.
 
 ## Source map
 

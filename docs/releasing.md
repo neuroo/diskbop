@@ -96,6 +96,12 @@ for signing and `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID` and `NOTARY_PASSWORD`
 for notarization. Local signing works independently of these repository
 settings. Never commit credentials or paste them into workflow inputs.
 
+Use the local procedure above for the current preview. Before enabling
+signed releases in Actions, update the workflow to run
+`bash Scripts/notarize.sh app` before packaging and
+`bash Scripts/notarize.sh dmg` afterwards. The existing workflow submits
+only the app. Verification requires a valid ticket on the disk image too.
+
 ## Publication
 
 Only push an annotated `v<version>` tag once the release has been approved.

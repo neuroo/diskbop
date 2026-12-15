@@ -143,4 +143,39 @@ struct AgentUpkeepTests {
         #expect(IndexUpkeep.debounce(forEntries: 1_000_000) == .milliseconds(625))
         #expect(IndexUpkeep.debounce(forEntries: 10_000_000) == .milliseconds(2000))
     }
+
+    @Test("An expensive scan delays only full retries and has a fixed, bounded deadline")
+    func fullScanPacing() {
+        var pacing = IndexUpkeep.Pacing()
+        let now = ContinuousClock.now
+        let count = 5_000_000
+        #expect(pacing.delay(entries: count, fullScan: true, now: now) == .seconds(2))
+        pacing.finishedScan(entries: count, started: now - .seconds(4), now: now)
+        #expect(pacing.delay(entries: count, fullScan: true, now: now) == .seconds(60))
+        #expect(pacing.delay(entries: count, fullScan: false, now: now) == .seconds(2))
+        for offset in 1...60 {
+            let time = now + .seconds(offset)
+            #expect(pacing.remaining(fullScan: true, now: time) == .seconds(60 - offset))
+        }
+        pacing.finishedScan(entries: 2, started: now - .seconds(20), now: now)
+        #expect(pacing.remaining(fullScan: true, now: now) == .seconds(60))
+        pacing.finishedScan(entries: count, started: now - .seconds(900), now: now)
+        #expect(pacing.remaining(fullScan: true, now: now) == .seconds(300))
+        pacing.finishedScan(entries: 2, started: now - .milliseconds(50), now: now)
+        #expect(pacing.delay(entries: 2, fullScan: true, now: now) == .milliseconds(400))
+    }
+
+    @Test("Large indexes coalesce continuous edits but react quickly after a quiet spell")
+    func sustainedEdits() {
+        var pacing = IndexUpkeep.Pacing()
+        let now = ContinuousClock.now
+        let count = 5_000_000
+        pacing.finishedBatch(entries: count, now: now)
+        #expect(pacing.delay(entries: count, fullScan: false, now: now) == .seconds(10))
+        #expect(pacing.delay(entries: count, fullScan: false, now: now + .seconds(3)) == .seconds(7))
+        #expect(pacing.delay(entries: count, fullScan: false, now: now + .seconds(30)) == .seconds(2))
+        #expect(pacing.remaining(fullScan: true, now: now) == .zero)
+        pacing.finishedBatch(entries: 2_000, now: now)
+        #expect(pacing.delay(entries: 2_000, fullScan: false, now: now) == .milliseconds(400))
+    }
 }

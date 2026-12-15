@@ -44,6 +44,47 @@ struct AppReplayTests {
         try #require(predicate(), "Timed out waiting for \(description)")
     }
 
+    @Test("A quiet disk commits the most recent batch once the write limit expires")
+    func lastBatchReachesDisk() async throws {
+        var tree = try FixtureTree(name: "app-last-write")
+        defer { tree.remove() }
+        let previous = try Scan.forWatching(root: tree.root).get().inventory
+        let (model, disk) = local(tree, index: previous)
+        defer { model.stop() }
+        await model.saveIndex(for: disk, force: true)
+        let url = try #require(AppSupport.indexFile(for: disk.identity.rawValue))
+        #expect(disk.lastSavedRevision == previous.revision)
+        disk.indexSavedAt = Date().addingTimeInterval(0.9 - IndexUpkeep.indexSaveInterval)
+        try tree.file("first", bytes: 42)
+        disk.inventory = try Scan.forWatching(root: tree.root).get().inventory
+        await model.saveIndex(for: disk)
+        let pending = try #require(disk.indexSaveTask)
+        try tree.file("last", bytes: 84)
+        let latest = try Scan.forWatching(root: tree.root).get().inventory
+        disk.inventory = latest
+        await model.saveIndex(for: disk)
+        #expect(disk.lastSavedRevision == previous.revision)
+        #expect(disk.indexSaveTask == pending)
+        try await wait(for: "last batch to be saved") { disk.lastSavedRevision == latest.revision }
+        #expect(disk.indexSaveTask == nil)
+        #expect(try InventorySnapshot.read(from: url).count == 3)
+    }
+
+    @Test("A paused disk cancels a queued index write")
+    func delayedSaveCancellation() async throws {
+        let tree = try FixtureTree(name: "app-cancel-save")
+        defer { tree.remove() }
+        let previous = try Scan.forWatching(root: tree.root).get().inventory
+        let (model, disk) = local(tree, index: previous)
+        defer { model.stop() }
+        disk.indexSavedAt = Date()
+        await model.saveIndex(for: disk)
+        let pending = try #require(disk.indexSaveTask)
+        model.setFileUpdatesPaused(true, for: disk)
+        #expect(pending.isCancelled && disk.indexSaveTask == nil)
+        #expect(disk.lastSavedRevision == nil)
+    }
+
     @Test("Clocked out and live changes arrive without a full scan")
     func resume() async throws {
         var tree = try FixtureTree(name: "app-reopen")

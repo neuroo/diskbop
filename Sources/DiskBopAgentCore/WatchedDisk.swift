@@ -41,6 +41,7 @@ final class WatchedDisk {
     /// Changed directories waiting for the debounce to run out.
     var pending: Set<String> = []
     var wantsReconciliation = false
+    var refreshPacing = IndexUpkeep.Pacing()
 
     func enqueue(_ paths: some Sequence<String>) {
         guard !wantsReconciliation else { return }

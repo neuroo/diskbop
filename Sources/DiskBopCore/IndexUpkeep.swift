@@ -25,6 +25,42 @@ public enum IndexUpkeep {
         .milliseconds(min(2000, max(400, entries / 1600)))
     }
 
+    /// One clock per watched scope. A dropped event during a long scan
+    /// still needs a follow-up, but must not keep the disk scanning forever.
+    /// Deadlines only move after work finishes, so incoming events cannot
+    /// keep postponing a queued update.
+    public struct Pacing: Sendable {
+        private var nextScan: ContinuousClock.Instant?
+        private var nextBatch: ContinuousClock.Instant?
+
+        public init() {}
+
+        public mutating func finishedScan(
+            entries: Int, started: ContinuousClock.Instant, now: ContinuousClock.Instant = .now
+        ) {
+            let elapsed = started.duration(to: now)
+            let bySize = Duration.seconds(min(60, max(0, entries / 16_000)))
+            let byCost = elapsed >= .seconds(2) ? elapsed * 3 : .zero
+            nextScan = now.advanced(by: min(.seconds(300), max(bySize, byCost)))
+            nextBatch = nil
+        }
+
+        public mutating func finishedBatch(entries: Int, now: ContinuousClock.Instant = .now) {
+            // Only sustained traffic on a large index pays this delay.
+            // The first event after a quiet spell uses the normal debounce.
+            nextBatch = now.advanced(by: .seconds(min(10, max(0, entries / 500_000))))
+        }
+
+        public func remaining(fullScan: Bool, now: ContinuousClock.Instant = .now) -> Duration {
+            guard let deadline = fullScan ? nextScan : nextBatch else { return .zero }
+            return max(.zero, now.duration(to: deadline))
+        }
+
+        public func delay(entries: Int, fullScan: Bool, now: ContinuousClock.Instant = .now) -> Duration {
+            max(IndexUpkeep.debounce(forEntries: entries), remaining(fullScan: fullScan, now: now))
+        }
+    }
+
     /// How often an index may be written out.
     ///
     /// Its only job is to make the next launch fast. Rewriting hundreds of

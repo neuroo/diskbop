@@ -104,6 +104,8 @@ final class Disk: Identifiable {
     var lastLowSpaceNotice: Date?
     @ObservationIgnored var capacityInFlight = false
     @ObservationIgnored var wantsReconciliation = false
+    @ObservationIgnored var refreshPacing = IndexUpkeep.Pacing()
+    @ObservationIgnored var indexSaveTask: Task<Void, Never>?
     @ObservationIgnored var replay: Task<Void, Never>?
     @ObservationIgnored var recoveryTask: Task<Void, Never>?
     @ObservationIgnored var watchID = UUID()
@@ -231,6 +233,11 @@ final class Disk: Identifiable {
     var mapEnvelope: DiskMap.Envelope?
 
     var isMap: Bool { mapEnvelope != nil }
+
+    func cancelIndexSave() {
+        indexSaveTask?.cancel()
+        indexSaveTask = nil
+    }
 
     // MARK: - The speedometer
 

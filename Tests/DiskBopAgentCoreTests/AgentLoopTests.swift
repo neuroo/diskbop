@@ -224,34 +224,6 @@ struct AgentLoopTests {
         #expect(AgentStatus.read(from: scene.paths.statusFile) == nil)
     }
 
-    @Test("An excessive watch backlog becomes one scan after memory recovers")
-    func excessiveBacklog() async throws {
-        var scene = try scene("burst")
-        defer { scene.fixture.remove() }
-        let identity = VolumeIdentity(uuid: "fixture-burst")
-        try writeIndex(for: identity, in: scene)
-        try write([record(scene, identity: identity)], to: scene)
-        let agent = Agent(paths: scene.paths)
-        defer { agent.stop() }
-        #expect(await agent.start() == .running)
-        let disk = try #require(agent.disks[identity])
-        agent.memoryPressureChanged(.warning)
-        let burst = FileChanges(
-            directories: (0...IndexUpkeep.pendingLimit).map { scene.root.path + "/d\($0)" },
-            needsFullReconciliation: false
-        )
-        agent.absorb(burst, for: identity)
-        agent.absorb(burst, for: identity)
-        #expect(disk.wantsReconciliation && disk.pending.isEmpty)
-        #expect(disk.refreshTask == nil)
-        try scene.fixture.file("new/arrived", bytes: 43)
-        agent.memoryPressureChanged(.normal)
-        try await until("one replacement scan") { agent.indexWriteCount == 1 }
-        let updated = disk.inventory
-        #expect(ChildIndex(updated).node(for: updated.rootPath + "/new/arrived", in: updated) != nil)
-        #expect(!disk.wantsReconciliation && disk.pending.isEmpty)
-    }
-
     @Test("The helper catches a change between the saved scan and startup")
     func whileClosed() async throws {
         var scene = try scene("closed")
@@ -418,5 +390,74 @@ struct AgentLoopTests {
         #expect(finished)
         #expect(agent.disks.isEmpty)
         #expect(!AgentLock.isHeld(at: scene.paths.lockFile))
+    }
+}
+
+extension AgentLoopTests {
+    private func checkReplacement(in disk: WatchedDisk, agent: Agent) async throws {
+        let original = disk.inventory.generation
+        try await until("one replacement scan") { agent.indexWriteCount == 1 }
+        let updated = disk.inventory
+        #expect(updated.generation != original)
+        #expect(ChildIndex(updated).node(for: updated.rootPath + "/new/arrived", in: updated) != nil)
+        // FSEvents can still deliver the fixture creation while the scan is
+        // committing. A folder update must not trigger another whole scan.
+        try await until("the last folder events to drain") {
+            disk.pending.isEmpty && disk.token == nil && disk.refreshTask == nil
+        }
+        #expect(!disk.wantsReconciliation && agent.indexWriteCount == 1)
+        #expect(disk.inventory.generation == updated.generation)
+    }
+
+    @Test("An excessive watch backlog becomes one scan after memory recovers")
+    func excessiveBacklog() async throws {
+        var scene = try scene("burst")
+        defer { scene.fixture.remove() }
+        let identity = VolumeIdentity(uuid: "fixture-burst")
+        try writeIndex(for: identity, in: scene)
+        try write([record(scene, identity: identity)], to: scene)
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        #expect(await agent.start() == .running)
+        let disk = try #require(agent.disks[identity])
+        agent.memoryPressureChanged(.warning)
+        let burst = FileChanges(
+            directories: (0...IndexUpkeep.pendingLimit).map { scene.root.path + "/d\($0)" },
+            needsFullReconciliation: false
+        )
+        agent.absorb(burst, for: identity)
+        agent.absorb(burst, for: identity)
+        #expect(disk.wantsReconciliation && disk.pending.isEmpty)
+        #expect(disk.refreshTask == nil)
+        try scene.fixture.file("new/arrived", bytes: 43)
+        agent.memoryPressureChanged(.normal)
+        try await checkReplacement(in: disk, agent: agent)
+    }
+
+    @Test("The helper keeps a single delayed scan and eventually picks up the newest files")
+    func pacedRetry() async throws {
+        var scene = try scene("paced")
+        defer { scene.fixture.remove() }
+        let identity = VolumeIdentity(uuid: "fixture-paced")
+        try writeIndex(for: identity, in: scene)
+        try write([record(scene, identity: identity)], to: scene)
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        #expect(await agent.start() == .running)
+        let disk = try #require(agent.disks[identity])
+        let now = ContinuousClock.now
+        disk.refreshPacing.finishedScan(entries: 5_000_000, started: now, now: now)
+        let change = FileChanges(directories: [], needsFullReconciliation: true)
+        for _ in 0..<20 { agent.absorb(change, for: identity) }
+        #expect(disk.wantsReconciliation && disk.refreshTask != nil)
+        try scene.fixture.file("new/arrived", bytes: 43)
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(disk.wantsReconciliation && agent.indexWriteCount == 0)
+        agent.memoryPressureChanged(.warning)
+        #expect(disk.refreshTask == nil)
+        let earlier = now - .seconds(61)
+        disk.refreshPacing.finishedScan(entries: 5_000_000, started: earlier, now: earlier)
+        agent.memoryPressureChanged(.normal)
+        try await checkReplacement(in: disk, agent: agent)
     }
 }

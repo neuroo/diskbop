@@ -91,7 +91,7 @@ extension Agent {
         guard !underMemoryPressure else { return }
         guard let disk = disks[identity], disk.refreshTask == nil, disk.token == nil,
               disk.replay == nil || disk.wantsReconciliation else { return }
-        let wait = IndexUpkeep.debounce(forEntries: disk.inventory.count)
+        let wait = disk.refreshPacing.delay(entries: disk.inventory.count, fullScan: disk.wantsReconciliation)
         disk.refreshTask = Task { [weak self] in
             do { try await Task.sleep(for: wait) } catch { return }
             guard !Task.isCancelled else { return }
@@ -109,6 +109,7 @@ extension Agent {
             }
         }
         if disk.wantsReconciliation {
+            guard disk.refreshPacing.remaining(fullScan: true) == .zero else { return }
             disk.wantsReconciliation = false
             disk.pending.removeAll()
             await reconcile(identity)
@@ -143,6 +144,7 @@ extension Agent {
         // the agent's largest fixed cost per refresh and the one that grew
         // with the disk rather than with what changed.
         disk.childIndex = refreshed.children
+        disk.refreshPacing.finishedBatch(entries: refreshed.inventory.count)
         disk.lastCheckedAt = Date()
         guard !refreshed.outcome.isEmpty || coverageChanged else { return }
         await save(disk)
@@ -157,6 +159,7 @@ extension Agent {
         let token = ScanToken()
         disk.token?.cancel()
         disk.token = token
+        let started = ContinuousClock.now
         let outcome = await AgentWork.scan(
             root: disk.root, options: disk.scanOptions, token: token
         )
@@ -171,10 +174,11 @@ extension Agent {
             return
         }
         disk.inventory = result.inventory
+        disk.refreshPacing.finishedScan(entries: result.inventory.count, started: started)
         // Every node number moved with the rescan.
         disk.childIndex = nil
         disk.lastCheckedAt = Date()
-        await save(disk, force: true)
+        await save(disk)
     }
 
     /// Writes the index out, at most once a minute.

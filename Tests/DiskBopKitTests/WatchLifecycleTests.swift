@@ -320,3 +320,58 @@ struct WatchLifecycleTests {
         #expect(disk.inventory == nil)
     }
 }
+
+extension WatchLifecycleTests {
+    @Test("An escalation waits, but a manual scan immediately supersedes the queued retry")
+    func manualScanOvertakesRetry() async throws {
+        var fixture = try FixtureTree(name: "retry-manual")
+        defer { fixture.remove() }
+        let disk = ModelFixtures.mountedDisk(at: fixture.root)
+        let model = model(showing: disk)
+        defer { model.stop() }
+        let previous = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        disk.inventory = previous
+        let now = ContinuousClock.now
+        disk.refreshPacing.finishedScan(entries: 5_000_000, started: now, now: now)
+        try fixture.file("new/arrived", bytes: 42)
+        let ordinary = FileChanges(directories: [fixture.root.path], needsFullReconciliation: false)
+        model.absorb(ordinary, for: disk.identity)
+        let dropped = FileChanges(directories: [], needsFullReconciliation: true)
+        for _ in 0..<20 { model.absorb(dropped, for: disk.identity) }
+        await model.applyPendingChanges(for: disk.identity)
+        #expect(disk.inventory?.revision == previous.revision)
+        #expect(disk.wantsReconciliation && model.refreshTasks.count == 1)
+        #expect(model.pendingChanges[disk.identity] == nil)
+        let retry = try #require(model.refreshTasks[disk.identity])
+        await model.scan(disk)
+        #expect(disk.inventory?.count == 3)
+        #expect(retry.isCancelled)
+        #expect(!disk.wantsReconciliation)
+        // The live watcher can legitimately report the new file during I/O.
+        // Any such folder updates must not be stuck behind the old retry.
+        model.absorb(ordinary, for: disk.identity)
+        #expect(model.pendingChanges[disk.identity]?.contains(fixture.root.path) == true)
+        #expect(model.refreshTasks[disk.identity]?.isCancelled == false)
+    }
+
+    @Test("Pausing and ejecting a watched disk both cancel its delayed scan")
+    func cancelDelayedScan() throws {
+        let fixture = try FixtureTree(name: "retry-cancel")
+        defer { fixture.remove() }
+        let disk = ModelFixtures.mountedDisk(at: fixture.root)
+        let model = model(showing: disk)
+        defer { model.stop() }
+        disk.inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        let now = ContinuousClock.now
+        disk.refreshPacing.finishedScan(entries: 5_000_000, started: now, now: now)
+        model.queueReconciliation(for: disk)
+        #expect(disk.wantsReconciliation && model.refreshTasks.count == 1)
+        model.setFileUpdatesPaused(true, for: disk)
+        #expect(disk.refreshPacing.remaining(fullScan: true) == .zero)
+        #expect(!disk.wantsReconciliation && model.refreshTasks.isEmpty)
+        model.setFileUpdatesPaused(false, for: disk)
+        #expect(disk.wantsReconciliation && model.refreshTasks.count == 1)
+        model.releaseForTesting(disk)
+        #expect(!disk.wantsReconciliation && model.refreshTasks.isEmpty)
+    }
+}

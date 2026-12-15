@@ -62,6 +62,8 @@ extension AppModel {
         disk.isPassiveScan = false
         disk.phase = nil
         disk.wantsReconciliation = false
+        disk.refreshPacing = IndexUpkeep.Pacing()
+        disk.cancelIndexSave()
         disk.waitingForMemory = false
         disk.pendingBatch = []
         disk.watcher?.stop()
@@ -127,12 +129,6 @@ extension AppModel {
         IndexUpkeep.isOwnWrite(path, under: AppSupport.ownPath)
     }
 
-    /// How long changes are collected before they are acted on. The same
-    /// figure the background agent waits, because they do the same work.
-    private func debounce(for disk: Disk) -> Duration {
-        IndexUpkeep.debounce(forEntries: disk.inventory?.count ?? 0)
-    }
-
     func queueReconciliation(for disk: Disk) {
         guard disk.isWatching, !disk.arePausedFileUpdates, disk.accessURL != nil,
               disk.volume.isMounted, !isAgentKeeping(disk) else { return }
@@ -146,8 +142,11 @@ extension AppModel {
     }
 
     func scheduleRefresh(for identity: VolumeIdentity) {
-        guard !underMemoryPressure, refreshTasks[identity] == nil else { return }
-        let wait = disks.first { $0.identity == identity }.map(debounce) ?? .milliseconds(400)
+        guard !underMemoryPressure, refreshTasks[identity] == nil,
+              let disk = disks.first(where: { $0.identity == identity }) else { return }
+        let wait = disk.refreshPacing.delay(
+            entries: disk.inventory?.count ?? 0, fullScan: disk.wantsReconciliation
+        )
         refreshTasks[identity] = Task { [weak self] in
             do { try await Task.sleep(for: wait) } catch { return }
             guard !Task.isCancelled else { return }
@@ -163,8 +162,16 @@ extension AppModel {
               !disk.isEjecting, disk.scanToken == nil, !disk.isMap,
               disk.volume.isMounted, disk.accessURL != nil else { return }
         if disk.wantsReconciliation {
+            guard disk.isWatching, !disk.arePausedFileUpdates, !isAgentKeeping(disk) else {
+                disk.wantsReconciliation = false
+                return
+            }
+            // A scheduled folder refresh may have turned into a full scan.
+            if !initiatedByUser, disk.refreshPacing.remaining(fullScan: true) > .zero {
+                scheduleRefresh(for: identity)
+                return
+            }
             disk.wantsReconciliation = false
-            guard disk.isWatching, !disk.arePausedFileUpdates, !isAgentKeeping(disk) else { return }
             await scan(disk, passive: true)
             return
         }
@@ -176,6 +183,7 @@ extension AppModel {
         disk.pendingBatch = paths
         let token = ScanToken()
         disk.scanToken = token
+        disk.isPassiveScan = !initiatedByUser
         defer { if disk.scanToken == nil { drain(disk) } }
         let options = scanOptions(for: disk, passive: !initiatedByUser)
         let previousCheck = disk.lastCheckedAt
@@ -192,11 +200,15 @@ extension AppModel {
         }
         guard disk.scanToken === token else { return }
         disk.scanToken = nil
+        disk.isPassiveScan = false
         disk.pendingBatch = []
         guard !token.isCancelled else { return }
         guard disk.inventory?.revision == inventory.revision else {
             enqueue(paths, for: disk)
             return
+        }
+        if !initiatedByUser {
+            disk.refreshPacing.finishedBatch(entries: refreshed.inventory.count)
         }
         await apply(refreshed, replacing: inventory, on: disk)
     }
@@ -360,15 +372,10 @@ extension AppModel {
 
     // MARK: - Scanning
 
-    func scan(_ disk: Disk, passive: Bool = false) async {
-        guard !disk.isEjecting, !disk.isMap, let root = disk.accessURL, disk.volume.isMounted else { return }
-        if underMemoryPressure {
-            disk.waitingForMemory = true
-            if passive { disk.wantsReconciliation = true }
-            return
-        }
-        disk.waitingForMemory = false
-        if passive && (disk.scanToken != nil || !disk.isWatching || disk.arePausedFileUpdates) { return }
+    private func claimScan(on disk: Disk, root: URL, passive: Bool) -> ScanToken {
+        // A manual scan supersedes a queued retry. Leaving its sleeping task
+        // registered would hold even normal changes until the old deadline.
+        refreshTasks.removeValue(forKey: disk.identity)?.cancel()
         preserveInterruptedBatch(on: disk)
         disk.replay?.cancel()
         disk.replay = nil
@@ -378,6 +385,19 @@ extension AppModel {
         disk.wantsReconciliation = false
         disk.isPassiveScan = passive
         disk.phase = passive ? .catchingUp : .reading(entries: 0, directory: root.lastPathComponent)
+        return token
+    }
+
+    func scan(_ disk: Disk, passive: Bool = false) async {
+        guard !disk.isEjecting, !disk.isMap, let root = disk.accessURL, disk.volume.isMounted else { return }
+        if underMemoryPressure {
+            disk.waitingForMemory = true
+            if passive { disk.wantsReconciliation = true }
+            return
+        }
+        disk.waitingForMemory = false
+        if passive && (disk.scanToken != nil || !disk.isWatching || disk.arePausedFileUpdates) { return }
+        let token = claimScan(on: disk, root: root, passive: passive)
         defer {
             if disk.scanToken === token {
                 disk.scanToken = nil
@@ -387,6 +407,7 @@ extension AppModel {
             }
         }
         disk.beginScan()
+        let started = ContinuousClock.now
         disk.failure = nil
 
         let identity = disk.identity
@@ -408,7 +429,8 @@ extension AppModel {
             let children = await ScanService.childIndex(of: result.inventory)
             guard disk.scanToken === token, !token.isCancelled || result.reachedEntryLimit else { return }
             install(result, children: children, on: disk, passive: passive)
-            await saveIndex(for: disk, force: true)
+            disk.refreshPacing.finishedScan(entries: result.inventory.count, started: started)
+            await saveIndex(for: disk, force: !passive)
         case .failure(let failure):
             disk.failure = failure.isPermissionDenied
                 ? "DiskBop couldn't open this folder. Choose it again to allow access."

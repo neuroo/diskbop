@@ -38,6 +38,7 @@ TOOL="$TOOL_DIR/diskbop-rusage"
 trap 'rm -f "$TOOL"; rmdir "$TOOL_DIR"' EXIT
 clang -O2 -o "$TOOL" -x c - <<'C'
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -47,14 +48,20 @@ int main(int argc, char **argv) {
 	if (argc != 3) { fprintf(stderr, "usage: %s pid seconds\n", argv[0]); return 2; }
 	pid_t pid = (pid_t)atoi(argv[1]);
 	unsigned seconds = (unsigned)atoi(argv[2]);
+	mach_timebase_info_data_t clock;
+	if (mach_timebase_info(&clock) != KERN_SUCCESS || !clock.denom) return 1;
 	struct rusage_info_v4 before, after;
 	if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&before) != 0) { perror("proc_pid_rusage"); return 1; }
-	sleep(seconds);
+	uint64_t start = mach_absolute_time();
+	while ((seconds = sleep(seconds)) != 0) {}
 	if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&after) != 0) { perror("proc_pid_rusage"); return 1; }
-	/* On Apple silicon the time fields are nanoseconds. */
-	unsigned long long cpu_ns = (after.ri_user_time - before.ri_user_time)
-	                          + (after.ri_system_time - before.ri_system_time);
-	printf("%llu %llu %llu %llu %llu %llu\n", cpu_ns,
+	if (after.ri_proc_start_abstime != before.ri_proc_start_abstime) return 1;
+	/* Both times use Mach ticks. On M1 the ratio is 125/3 ns per tick. */
+	uint64_t elapsed = mach_absolute_time() - start;
+	uint64_t cpu = (after.ri_user_time - before.ri_user_time)
+	             + (after.ri_system_time - before.ri_system_time);
+	double ns_per_tick = (double)clock.numer / clock.denom;
+	printf("%.0f %.0f %llu %llu %llu %llu %llu\n", cpu * ns_per_tick, elapsed * ns_per_tick,
 	       (unsigned long long)(after.ri_interrupt_wkups - before.ri_interrupt_wkups),
 	       (unsigned long long)(after.ri_pkg_idle_wkups - before.ri_pkg_idle_wkups),
 	       (unsigned long long)(after.ri_cycles - before.ri_cycles),
@@ -64,16 +71,16 @@ int main(int argc, char **argv) {
 }
 C
 
-read -r CPU_NS INTERRUPT_WAKEUPS IDLE_WAKEUPS CYCLES INSTRUCTIONS ENERGY_NJ \
+read -r CPU_NS WALL_NS INTERRUPT_WAKEUPS IDLE_WAKEUPS CYCLES INSTRUCTIONS ENERGY_NJ \
 	< <("$TOOL" "$PID" "$SECONDS_TO_SAMPLE")
 
-per_second() { echo "$1 / $SECONDS_TO_SAMPLE" | bc -l; }
+per_second() { echo "$1 * 1000000000 / $WALL_NS" | bc -l; }
 
-printf '%s (pid %s), %ss idle:\n' "$PROCESS" "$PID" "$SECONDS_TO_SAMPLE"
-printf '  timer fires    %8d      %6.1f/s  (interrupt wakeups)\n' \
+printf '%s (pid %s), %.2fs sample:\n' "$PROCESS" "$PID" "$(echo "$WALL_NS / 1000000000" | bc -l)"
+printf '  interrupts     %8d      %6.1f/s  (interrupt wakeups)\n' \
 	"$INTERRUPT_WAKEUPS" "$(per_second "$INTERRUPT_WAKEUPS")"
 printf '  cpu time       %8.2f ms   %6.4f%% of one core\n' \
-	"$(echo "$CPU_NS / 1000000" | bc -l)" "$(echo "$CPU_NS / ($SECONDS_TO_SAMPLE * 10000000)" | bc -l)"
+	"$(echo "$CPU_NS / 1000000" | bc -l)" "$(echo "$CPU_NS * 100 / $WALL_NS" | bc -l)"
 printf '  cycles         %8.2f M    %6.2f M/s\n' \
 	"$(echo "$CYCLES / 1000000" | bc -l)" "$(per_second "$(echo "$CYCLES / 1000000" | bc -l)")"
 printf '  instructions   %8.2f M    %6.2f M/s\n' \

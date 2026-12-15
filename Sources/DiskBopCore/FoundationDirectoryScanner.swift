@@ -193,25 +193,23 @@ public enum FoundationDirectoryScanner {
         let isLink = values.isSymbolicLink == true
         let allocated = isLink ? 0 : Int64(values.totalFileAllocatedSize ?? 0)
         let logical = isLink ? 0 : Int64(values.fileSize ?? 0)
-        // A file with bytes but no storage is either in iCloud or entirely
-        // sparse, and only `st_flags` tells them apart. That is one extra
-        // `lstat` for the handful of entries that could be either, against
-        // asking the ubiquity service about every entry in the tree — which
-        // measured at fifteen times the cost of the whole walk.
-        if allocated == 0, logical > 0, isDataless(url) { flags.insert(.dataless) }
-
-        // The inode and how many names point at it, when the caller asked.
-        // Off by default, and that is not laziness: the published comparison
-        // against this engine has to be fair, and `lstat` per entry on a walk
-        // that is already twenty times slower would flatter the fast one.
-        // `ScannerTests.enginesAgree` turns it on, because hard-link
-        // accounting is an invariant with nothing else to check it against.
+        // A file with bytes but no storage can be sparse or an iCloud
+        // placeholder. Get flags and identity in the same call when needed.
         var fileID: UInt64 = 0
-        if options.wantsIdentity {
+        if options.wantsIdentity || (allocated == 0 && logical > 0) {
             var info = stat()
-            if lstat(url.path(percentEncoded: false), &info) == 0 {
-                fileID = UInt64(info.st_ino)
-                if !isDirectory(values), info.st_nlink > 1 { flags.insert(.hardLinked) }
+            // The enumerator supplies URLs relative to the selected root.
+            // A relative POSIX path would be resolved against our working directory.
+            let found = url.absoluteURL.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return false }
+                return lstat(path, &info) == 0
+            }
+            if found {
+                if options.wantsIdentity {
+                    fileID = UInt64(info.st_ino)
+                    if !isDirectory(values), info.st_nlink > 1 { flags.insert(.hardLinked) }
+                }
+                if info.st_flags & UInt32(SF_DATALESS) != 0 { flags.insert(.dataless) }
             }
         }
 
@@ -239,12 +237,6 @@ public enum FoundationDirectoryScanner {
 
     private static func isDirectory(_ values: URLResourceValues) -> Bool {
         values.isDirectory == true
-    }
-
-    private static func isDataless(_ url: URL) -> Bool {
-        var info = stat()
-        guard lstat(url.path(percentEncoded: false), &info) == 0 else { return false }
-        return info.st_flags & UInt32(SF_DATALESS) != 0
     }
 
     private static func modifiedSeconds(_ date: Date?) -> Int32 {

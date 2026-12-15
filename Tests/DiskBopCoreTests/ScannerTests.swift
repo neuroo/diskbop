@@ -94,6 +94,7 @@ struct ScannerTests {
         defer { fixture.remove() }
         try fixture.grow(directories: 12, filesPerDirectory: 6, bytes: 2048)
         try fixture.file(".hidden-config", bytes: 128)
+        try fixture.file("Media/100% ready #1.mov", bytes: 210)
         try fixture.file("Media/holiday.mov", bytes: 900_000)
         try fixture.file("Media/notes.pdf", bytes: 4096, modified: Date(timeIntervalSince1970: 1_100_000_000))
         try fixture.directory("Photos.photoslibrary/database")

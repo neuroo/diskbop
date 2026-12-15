@@ -33,7 +33,8 @@ struct SpaceControlTests {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
-        let root = SpaceView(model: model, disk: disk, inventory: inventory)
+        var presented: String?
+        let root = SpaceView(model: model, disk: disk, inventory: inventory) { presented = $0 }
         let host = NSHostingView(rootView: root)
         host.frame = NSRect(x: 0, y: 0, width: 1_100, height: 760)
         let window = NSWindow(
@@ -63,6 +64,20 @@ struct SpaceControlTests {
         // An event delivered in that interval cannot change the selection.
         oldFile.performClick(nil)
         #expect(model.review.isEmpty)
+        // "reel-04-sel-01.mov" also appears in Footage's recursive list.
+        // On macOS 15 the old row can remain attached until the next display pass.
+        let expected = SpaceRequest.key(
+            revision: inventory.revision,
+            scope: model.query.scope,
+            minimumVisibleBytes: model.settings.minimumVisibleBytes,
+            includeHidden: model.settings.showsHiddenFiles
+        )
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while presented != expected, ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(presented == expected)
         let reel = try await button("reel-04-sel-01.mov", in: host)
         reel.performClick(nil)
         #expect(model.review.count == 1)

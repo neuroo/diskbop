@@ -81,10 +81,15 @@ final class Thumbnails {
             representationTypes: .thumbnail
         )
         inFlight[key] = Task { [weak self] in
-            let image = try? await QLThumbnailGenerator.shared
-                .generateBestRepresentation(for: request)
-                .nsImage
+            // Keep the Quick Look representation on its callback queue. Only the
+            // immutable pixels cross to the main actor, where AppKit owns the image.
+            let pixels: CGImage? = await withCheckedContinuation { continuation in
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { @Sendable result, _ in
+                    continuation.resume(returning: result?.cgImage)
+                }
+            }
             guard !Task.isCancelled else { return }
+            let image = pixels.map { NSImage(cgImage: $0, size: .zero) }
             self?.finish(key, image: image, size: size, scale: scale, onReady: onReady)
         }
     }

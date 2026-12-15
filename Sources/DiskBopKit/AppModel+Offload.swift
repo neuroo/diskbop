@@ -250,11 +250,11 @@ extension AppModel {
             offloadRun?.isChecking = false
             let result = await transfer.move(item) { [weak self, done] bytes in
                 Task { @MainActor [weak self] in
-                    guard let self, offloadToken === transfer.token, var run = offloadRun,
+                    guard let self, self.offloadToken === transfer.token, var run = self.offloadRun,
                           run.index == index + 1, run.bytesDone < done + bytes else { return }
                     run.bytesDone = done + bytes
                     run.isChecking = bytes >= item.bytes
-                    offloadRun = run
+                    self.offloadRun = run
                 }
             }
             done += item.bytes

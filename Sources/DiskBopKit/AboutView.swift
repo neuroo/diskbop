@@ -8,6 +8,7 @@ import SwiftUI
 struct AboutView: View {
 
     @Environment(\.openURL) private var openURL
+    var version = Bundle.main.shortVersion
 
     var body: some View {
         VStack(spacing: 14) {
@@ -16,7 +17,7 @@ struct AboutView: View {
                 Text("DiskBop")
                     .font(.display(26, .bold))
                     .foregroundStyle(Palette.ink)
-                Text("Version \(Bundle.main.shortVersion)")
+                Text("Version \(version)")
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.inkFaint)
             }
@@ -29,10 +30,10 @@ struct AboutView: View {
                 .frame(maxWidth: 300)
 
             VStack(alignment: .leading, spacing: 8) {
-                point("lock.shield", "Nothing leaves your Mac. DiskBop has no network code at all.")
-                point("eye", "Reads names, sizes and dates. Never the contents of your files.")
-                point("trash", "Moves items to the Trash, where you can put them back. "
-                    + "It never deletes anything outright.")
+                point("lock.shield", "Your index stays on this Mac. No account or analytics.")
+                point("eye", "Scans use file metadata. Previews, duplicate checks and transfers "
+                    + "can read file contents.")
+                point("trash", "Moved items stay in the Trash until you empty it.")
             }
             .padding(14)
             .background { CardBackground(radius: 12) }

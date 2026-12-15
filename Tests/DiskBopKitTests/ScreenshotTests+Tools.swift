@@ -142,7 +142,7 @@ extension ScreenshotTests {
         let index = try #require(disk.inventory)
         let children = try #require(disk.childIndex)
         _ = await model.loadTools(on: disk, inventory: index, children: children)
-        try await renderMenu(model, height: 412, named: "39-ai-menu")
+        try await renderMenu(model, named: "39-ai-menu")
     }
 
     private func allAgentFiles(

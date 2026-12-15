@@ -1,178 +1,172 @@
-# DiskBop
+<p align="center">
+  <img src="App/AppIcon.iconset/icon_256x256.png" width="104" alt="DiskBop’s smiling hard drive">
+</p>
+<h1 align="center">DiskBop</h1>
+<p align="center"><strong>See what’s filling your Mac and external drives. Choose what to keep.</strong></p>
+<p align="center">
+  <a href="#get-diskbop">Get DiskBop</a> ·
+  <a href="docs/screenshots.md">Screenshots</a> ·
+  <a href="#ai-and-coding-tools">AI &amp; coding</a> ·
+  <a href="PRIVACY.md">Privacy</a> ·
+  <a href="#build-and-test">Build from source</a>
+</p>
 
-DiskBop shows where the space went on your Mac and external drives. Start with
-a free-space reading, open a folder to see what’s big, then choose what belongs
-in the Trash.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/01-your-disks-dark.png">
+  <img src="img/screenshots-v2/01-your-disks-light.png" alt="Overview shows 17.1 GiB free on Macintosh HD, a growing Footage folder on Studio drive and two disconnected drives." width="872">
+</picture>
 
-**[Private preview](https://github.com/neuroo/diskbop/releases)** · Apple silicon · macOS 14 or later · Swift 6 · MIT
+DiskBop puts free space in your menu bar. When a disk starts filling up, open
+it to see which folders grew, inspect individual files and move the ones you
+choose to the Trash. Everything runs locally on your Mac.
 
-[Release notes](docs/releases/2026.12.15.md) · [Build from source](#build-and-test) · [CI](https://github.com/neuroo/diskbop/actions/workflows/ci.yml)
+## Get DiskBop
 
-<img src="img/screenshots-v2/01-your-disks-light.png" width="900" alt="DiskBop showing free space on the startup disk and an external SSD, its five largest folders and disconnected drives">
+**Apple silicon · macOS 14 Sonoma or later · [MIT license](LICENSE)**
 
-## Start with a disk
+DiskBop is in preview. [Build it locally](#build-and-test) or check
+[GitHub Releases](https://github.com/neuroo/diskbop/releases) for a build
+marked **Developer ID signed and notarized**. Open the DMG and drag DiskBop
+to Applications. The ZIP contains the same app.
 
-- **Just watch free space.** Turn on Watch from Overview. Capacity has its own
-  timestamp and works without giving DiskBop access to files. The menu bar
-  shows the last reading. Low-space and rapid-growth alerts are optional.
-- **Explore Macintosh HD.** Select the disk and choose the disk itself or a
-  folder in the macOS picker. You can start small and expand access later.
-  System restrictions still apply. The scan details show skipped folders, the
-  current limit and how to try a narrower scan.
-- **Bring a drive back.** After you eject a physical drive, its card retains the
-  last reading. Open Disk Utility to unlock encrypted drives. Read-only disk
-  images such as application installers disappear when unmounted. Writable
-  images and read-only physical drives follow the usual disk rules.
+## Watch a drive without scanning it
 
-<img src="img/screenshots-v2/42-explore-disk-light.png" width="900" alt="Disk access choices for a Mac">
-<img src="img/screenshots-v2/04-menu-light.png" width="300" alt="Free space and the time of the last reading in the menu bar">
+<table>
+  <tr>
+    <td width="60%" valign="middle">
+      <p>In <strong>Overview</strong>, choose <strong>Watch free space</strong>.
+      DiskBop checks capacity without opening your files or asking for folder access.
+      The menu shows when it last checked.</p>
+      <p>Turn on alerts for low space or rapid growth. With enough history, DiskBop
+      estimates how long the remaining space might last at the current rate.</p>
+      <p>Eject a drive from the menu. Its last reading stays in your disk library.
+      Read-only installer images disappear when you eject them.</p>
+    </td>
+    <td align="center">
+      <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/17-menu-weather-dark.png">
+  <img src="img/screenshots-v2/17-menu-weather-light.png" alt="Menu bar showing the last capacity check, a growth forecast and an eject button." width="284">
+</picture>
+    </td>
+  </tr>
+</table>
 
-## Find large and old files
+## Find the files taking up space
 
-**Space** puts the largest folders beside the largest individual files within
-them. Select a folder to drill down. **Files** lets you narrow the list by
-name, size, kind and last modification date. A file can be read often without
-being modified. Age alone is a poor reason to remove it.
+Select **Macintosh HD** or an external disk. Choose the disk itself or just
+one folder in the macOS picker. **Space** ranks the folders and shows the
+largest files inside each one. If macOS skips a protected folder, open
+[Scan details](docs/screenshots.md#disks-and-access) to see what’s missing.
 
-<img src="img/screenshots-v2/29-root-light.png" width="900" alt="Folders ranked by size alongside individual large files">
-<img src="img/screenshots-v2/03-filtered-light.png" width="900" alt="Files at least one GiB in size and last modified over a year ago">
+### Start with the map
 
-**Map** draws files and folders by allocated size. Click a rectangle to inspect
-it, open a folder to explore further, or right-click for actions. A grouped
-rectangle opens its list. It cannot be trashed as a group.
+Press **⌘2** to open **Map**. Bigger rectangles take more space. Here,
+`Conference recording.mov` takes 2.4 GiB. Select it to see its full path,
+show it in Finder, add it to a review or move it to the Trash. Open a folder
+to explore its contents.
 
-<img src="img/screenshots-v2/40-map-selection-light.png" width="900" alt="A selected file on the storage map with its path and available actions">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/40-map-selection-dark.png">
+  <img src="img/screenshots-v2/40-map-selection-light.png" alt="Storage map with Conference recording.mov selected and its Finder, review and Trash actions visible." width="872">
+</picture>
 
-**Changes** shows recent growth and daily comparisons when history is enabled.
-**Media** groups photos and videos by date. **Duplicates** compares the contents
-of eligible local files when you start a check. Saved disk maps can be opened
-and searched without the original disk. Treat an exported map as private.
+### Find large files you haven’t changed lately
 
-**Compare** uses the two disks you pick. Choose a total to open the matching
-files and see the other disk’s name in the **Elsewhere** filter. A match means
-the name, size and modification date agree. Check the contents before relying
-on a copy, especially when looking at a saved list from a disconnected disk.
+Open **Files** with **⌘3**. Set **Last changed** to **More than 1 year ago**
+and **File size** to **1 GiB** or larger. On this sample drive, five files
+match. The date tells you when each file was last modified. You may still
+open or use it regularly.
 
-## AI & coding
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/03-filtered-dark.png">
+  <img src="img/screenshots-v2/03-filtered-light.png" alt="Five files match the size and date filters. Two selected items total 10.6 GiB." width="872">
+</picture>
 
-Choose **AI & coding** or press **⌘8**. An existing scan can reveal storage
-used by Codex, Claude Code, Cursor, GitHub Copilot, Gemini CLI, Ollama and other
-tools. Switch between tools and categories, or open **All files** and search
-across tools. Hidden folders are included here. Recognition uses known paths
-and names and may miss a custom installation. Use **Tool folders** to label a
-folder inside the current scan.
+## AI and coding tools
 
-<img src="img/screenshots-v2/32-ai-coding-light.png" width="900" alt="Codex worktrees, sessions, caches, logs, backups and settings broken down by size">
+Open **AI & coding** with **⌘8** to see how much space Codex, Claude Code,
+Cursor, GitHub Copilot, Gemini CLI, Ollama and other tools use. Switch between
+tools and data types, or search across **All files**. DiskBop recognizes
+paths in your scan, including hidden folders. It doesn’t read your prompts.
 
-Worktrees may contain uncommitted changes. Chats, checkpoints, model weights,
-databases and settings may be expensive or impossible to replace. The bulk
-review only offers eligible local files in recognized cache and log locations.
-It starts with nothing selected. You can inspect other files individually.
-Close the relevant tool before removing data it might still be using.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/32-ai-coding-dark.png">
+  <img src="img/screenshots-v2/32-ai-coding-light.png" alt="AI and coding storage by tool. Codex uses 12.2 GiB, with worktrees, sessions, caches and logs listed separately." width="872">
+</picture>
 
-<img src="img/screenshots-v2/33-ai-review-dark.png" width="720" alt="Reviewing older cache and log files individually">
+Of the 12.2 GiB used by Codex here, 7.5 GiB is in worktrees. Those can contain
+uncommitted code. The [bulk review](docs/screenshots.md#ai-and-coding) offers
+only eligible older caches and logs, with nothing preselected. Quit the tool
+before removing files it may still be using.
 
 ## Review before moving
 
-Use **Add to review** to collect items, or **Move to Trash…** for a single
-item. Direct moves ask for confirmation. A folder includes its hidden contents.
-DiskBop checks the target again and reports failures. The system Trash stays
-under your control. Emptying it in Finder is a separate decision.
+<table>
+  <tr>
+    <td width="45%" valign="middle">
+      <p><strong>Add to Review</strong> collects items as you browse. The review
+      shows full paths and warns about hidden selections, libraries, folders and
+      cloud-only files. A direct <strong>Move to Trash…</strong> asks for confirmation.</p>
+      <p>Need to keep a file? <strong>Move to a disk…</strong> copies it to the
+      destination and verifies the copy before trying to put the original in
+      the Trash.</p>
+      <p>Files in the Trash still take space. Check the result in Finder before
+      emptying it.</p>
+    </td>
+    <td align="center">
+      <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/27-review-dark.png">
+  <img src="img/screenshots-v2/27-review-light.png" alt="Review for four items, including a folder, a Photos library and one item hidden by the current filters." width="480">
+</picture>
+    </td>
+  </tr>
+</table>
 
-**Move to a disk** copies to a chosen destination, verifies the copy and only
-then attempts to move the original to the Trash. Existing destination files
-are preserved. Keep a backup of anything irreplaceable.
+## More ways to explore
 
-Free space and the sum of file sizes can differ. The view covers the selected
-scan and may be partial. Shared storage, APFS snapshots, other volumes,
-purgeable space and items in the Trash affect how much space actually returns.
+| You want to… | Open |
+| --- | --- |
+| Find what grew this week | [Changes](docs/screenshots.md#files-and-history) to compare saved readings and open the folders that grew. |
+| See what’s on a disconnected drive | [Disk library](docs/screenshots.md#disks-and-access) to check a last scan or open a saved map. |
+| Clear out old recordings | [Media](docs/screenshots.md#photos-and-video) to browse photos and videos by date, size or source. |
+| Check whether two files have the same contents | [Duplicates](docs/screenshots.md#review-and-transfer) to compare eligible local files. **Compare** across disks uses name, size and date only. |
+| Unlock an encrypted disk | [Open Disk Utility](docs/screenshots.md#disks-and-access) to unlock it in macOS. DiskBop never asks for the password. |
 
-## Performance and privacy
+[Browse all 47 screens in light and dark mode →](docs/screenshots.md)
 
-The fast scanner reads directory metadata in batches. The index stores names
-as packed bytes and numeric fields in columns. A separate child index supports
-navigation. Watched folders use filesystem events. Missing or ambiguous events
-trigger a fresh check. Capacity-only watching skips this work entirely.
+## Privacy and performance
 
-The default ceiling is five million entries per scan. Higher limits consume
-more memory. Use **Settings → Limits** or scan a smaller folder if needed.
-When macOS signals memory pressure, DiskBop pauses background file work and
-releases derived data. Critical pressure also stops active scans. A usable
-previous index remains available.
+DiskBop has no account, analytics or built-in network service. The sandboxed
+app requests read and write access to the locations you select. Saved maps
+can include private filenames. See [what DiskBop reads and stores](PRIVACY.md).
 
-DiskBop has no account, analytics or built-in network service. The signed
-sandbox permissions and local data formats are described in [Privacy](PRIVACY.md).
-The [screenshot gallery](img/screenshots-v2/) uses fictional disks and files.
+The scanner reads metadata in batches. Filters and the map use an in-memory
+index. Watched folders use filesystem events. The default limit is five million
+entries per scan. Choose a lower limit in **Settings → Scanning → Limits** or
+scan one folder at a time to use less memory. [How to measure performance](docs/development.md#performance)
 
 ## Build and test
 
-Use an Apple silicon Mac with Xcode and its command line tools selected.
-There are no third-party package dependencies.
+On an Apple silicon Mac with Xcode and Swift 6, run these commands from the
+repository root. There are no third-party Swift package dependencies.
 
 ```bash
-swift test --no-parallel
-swift test --no-parallel -c release
 Scripts/build-app.sh
 open dist/DiskBop.app
 ```
 
-The standard local build is sandboxed and ad hoc signed. This preview has no
-Developer ID notarization or Mac App Store distribution approval. Build from
-source for local development.
+Local builds use the App Sandbox and an ad hoc signature by default.
 
 ```bash
-swiftlint lint --strict
-Scripts/package.sh
-Scripts/verify-release.sh
-DISKBOP_SCREENSHOTS="$PWD/img/screenshots-v2" swift test --no-parallel --filter ScreenshotTests
-DISKBOP_VOLUME_TESTS=1 swift test --no-parallel --filter OffloadVolumeTests
-DISKBOP_MEMORY=1 swift test --no-parallel -c release --filter LargeRefreshTests
-Scripts/benchmark.sh
+swift test --no-parallel
+swift test --no-parallel -c release
 ```
 
-The volume tests mount temporary disk images and exercise copy, verification
-and ejection. The memory test switches views while changing a five-million-entry
-fixture and reads the process footprint from macOS. Set
-`DISKBOP_MEMORY_UPDATES=180` for a longer run. Run performance tests on
-a quiet machine and record the hardware, storage and cache state with results.
+[Developer guide](docs/development.md) · [CI](https://github.com/neuroo/diskbop/actions/workflows/ci.yml) · [App artwork](docs/avatar.md)
 
 ## Releases
 
-Each [GitHub release](https://github.com/neuroo/diskbop/releases) has a DMG, a ZIP
-and `SHA256SUMS`. Both archives contain the same app. Download all three files
-into a folder and run `shasum -a 256 -c SHA256SUMS` there to check the downloads.
+Each release includes a DMG, a ZIP and `SHA256SUMS`. To verify both downloads,
+put the three files in one folder and run `shasum -a 256 -c SHA256SUMS` there.
 
-Use `Scripts/bump-version.sh` to set the date in `VERSION`. A second build on
-the same day adds a counter, for example `2026.12.15.2`. Add the highlights to
-`docs/releases/<version>.md`, commit the changes and push the branch for CI.
-
-- **Prepare a preview** by running the [Release workflow](https://github.com/neuroo/diskbop/actions/workflows/release.yml)
-  on the tested commit with the version in `VERSION`. Manual runs create or
-  update a draft prerelease and leave it unpublished.
-- **Verify** with `Scripts/test-release.sh` for offline workflow checks and
-  `Scripts/verify-release.sh` for package and signature checks. With packages in
-  `dist` and GitHub CLI signed in, `Scripts/github-release.sh --check` previews
-  the release notes and checks the remote target without editing the draft.
-- **Publish** by pushing an annotated `v<version>` tag for the approved commit.
-  Only a tag build signed with Developer ID and notarized by Apple can publish
-  automatically. The workflow compares the SHA-256 digests on GitHub with the
-  local files before publishing. Without both, the release stays in draft.
-
-## Source and design
-
-| Path | Contents |
-| --- | --- |
-| `Sources/DiskBopCore` | Scan engines, packed index, events, queries, storage classification and history |
-| `Sources/DiskBopKit` | SwiftUI and AppKit views, disk access, file actions and state |
-| `Sources/DiskBopAgentCore` | Optional background indexing while the main app is closed |
-| `Sources/DiskBop` and `Sources/DiskBopAgent` | App and helper entry points |
-| `Sources/DiskBopFixtures` and `Tests` | Reproducible sample disks, tests and measurements |
-| `App` and `Scripts` | Bundle resources, entitlements, build and packaging |
-
-The [research](docs/product-research.md), [business case](docs/business-case-v2.md),
-[UX proposals](docs/mvp-ux-v2.md), [disk watching notes](docs/disk-watching-v3.md),
-[history design](docs/memory-drawer-weather-v4.md),
-[media design](docs/media-reel-sift-offload-v4.md) and [avatar](docs/avatar.md)
-document the design process. Pricing and distribution plans are proposals.
-
-[MIT license](LICENSE)
+[Release notes](docs/releases/) · [Signing, notarization and release checks](docs/releasing.md)

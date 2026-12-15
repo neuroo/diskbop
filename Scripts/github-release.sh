@@ -33,10 +33,14 @@ REF="$(gh api "repos/$REPO/git/matching-refs/tags/$TAG" |
 if [[ -n "$REF" ]]; then
 	[[ "$(gh api "repos/$REPO/commits/$TAG" --jq .sha)" == "$SHA" ]] || die "$TAG points elsewhere."
 fi
-SIGNED=false
-if [[ "${HAS_SIGNING_CERT:-}" == true && "${HAS_NOTARY:-}" == true ]]; then SIGNED=true; fi
+SIGNING=adhoc
+if [[ "${HAS_SIGNING_CERT:-}" == true ]]; then SIGNING=developer-id; fi
+if [[ "${HAS_NOTARY:-}" == true ]]; then
+	[[ "$SIGNING" == developer-id ]] || die "Notarization requires Developer ID."
+	SIGNING=notarized
+fi
 if [[ "$MODE" == --publish ]]; then
-	[[ "$SIGNED" == true && "$REF" == "refs/tags/$TAG" &&
+	[[ "$SIGNING" == notarized && "$REF" == "refs/tags/$TAG" &&
 		"${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == "$REF" ]] ||
 		die "Publication requires the matching signed and notarized tag build."
 fi
@@ -53,6 +57,16 @@ if [[ -n "$ID" ]]; then
 	jq -e --arg dmg "${FILES[0]}" --arg zip "${FILES[1]}" \
 		'all(.assets[]; .name == $dmg or .name == $zip or .name == "SHA256SUMS")' \
 		<<< "$MATCH" >/dev/null || die "The draft has additional assets. Review it before replacing files."
+	# Manual workflows often have no access to the release certificate.
+	# Keep them from overwriting a signed preview with an ad hoc build.
+	BODY="$(jq -r '.body // ""' <<< "$MATCH")"
+	if [[ "$SIGNING" != notarized && ( "$BODY" == *'<!-- diskbop:notarized -->'* ||
+		"$BODY" == *'signed with a Developer ID and notarized by Apple'* ) ]]; then
+		die "This draft is already notarized."
+	fi
+	if [[ "$SIGNING" == adhoc && "$BODY" == *'<!-- diskbop:developer-id -->'* ]]; then
+		die "This draft already has a Developer ID signature."
+	fi
 fi
 
 # Verify exactly the files that will be uploaded. The manifest uses basenames.
@@ -70,8 +84,13 @@ NOTES="$WORK/notes.md"
 	echo "### Installation"
 	echo
 	echo "The DMG and ZIP contain the same sandboxed app and login helper."
-	if [[ "$SIGNED" == true ]]; then
-		echo "The app is signed with a Developer ID and notarized by Apple. Drag DiskBop to Applications."
+	echo "<!-- diskbop:$SIGNING -->"
+	if [[ "$SIGNING" == notarized ]]; then
+		echo "The app and disk image are signed with Developer ID and notarized by Apple."
+		echo "Open the DMG and drag DiskBop to Applications, or unzip the ZIP and move the app there."
+	elif [[ "$SIGNING" == developer-id ]]; then
+		echo "The app, helper and disk image have timestamped Developer ID signatures."
+		echo "**This preview has not been notarized by Apple.** macOS may block the download."
 	else
 		echo "This test build has no Apple notarization. macOS may block the download."
 		echo "For local testing, build this revision with \`Scripts/build-app.sh\` and open \`dist/DiskBop.app\`."
@@ -95,10 +114,6 @@ if [[ "$MODE" == --check ]]; then
 fi
 
 Scripts/verify-release.sh
-if [[ "$SIGNED" == true ]]; then
-	xcrun stapler validate "$DIST/DiskBop.app"
-	spctl --assess --type execute --verbose=2 "$DIST/DiskBop.app"
-fi
 release() { gh release "$@" --repo "$REPO"; }
 TITLE="DiskBop $MARKETING_VERSION"
 META=(--draft --prerelease --target "$SHA" --title "$TITLE preview" --notes-file "$NOTES")
@@ -108,7 +123,10 @@ if [[ -z "$ID" ]]; then
 else
 	# Recheck by ID before replacing only these three assets on the draft.
 	gh api "repos/$REPO/releases/$ID" |
-		jq -e --arg tag "$TAG" '.draft and .prerelease and .tag_name == $tag' >/dev/null ||
+		jq -e --arg tag "$TAG" --argjson before "$MATCH" \
+			'.draft and .prerelease and .tag_name == $tag and .updated_at == $before.updated_at
+			and .body == $before.body and .target_commitish == $before.target_commitish
+			and .assets == $before.assets' >/dev/null ||
 		die "The draft changed."
 	release upload "$TAG" --clobber "${ASSETS[@]}"
 	release edit "$TAG" "${META[@]}"

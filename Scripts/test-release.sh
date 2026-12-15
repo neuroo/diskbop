@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source Scripts/version.sh
+bash Scripts/test-notarize.sh
 diskbop_parse_version 2024.02.29
 [[ "$BUILD_NUMBER" == 2024022901 ]]
 diskbop_parse_version 2024.02.29.2
@@ -26,7 +27,8 @@ echo archive > dist/DiskBop-2026.12.15.zip
 (cd dist && shasum -a 256 ./*.dmg ./*.zip | sed 's@  \./@  @' > SHA256SUMS)
 cat > Scripts/verify-release.sh <<'VERIFY'
 #!/bin/bash
-echo verify >> actions
+[[ "${BAD_PACKAGE:-0}" == 0 ]] || exit 1
+echo "verify $HAS_SIGNING_CERT $HAS_NOTARY" >> actions
 VERIFY
 cat > mock/git <<'GIT'
 #!/bin/bash
@@ -45,7 +47,7 @@ case "$*" in
 	"api repos/example/test/git/matching-refs/tags/v2026.12.15")
 		if [[ -n "$TAG_SHA" ]]; then echo '[{"ref":"refs/tags/v2026.12.15"}]'; else echo '[]'; fi ;;
 	"api --paginate --slurp repos/example/test/releases?per_page=100") echo "$STATE" ;;
-	"api repos/example/test/releases/12") jq -c '.[0][0]' <<< "$STATE" ;;
+	"api repos/example/test/releases/12") jq -c '.[0][0]' <<< "${CURRENT_STATE:-$STATE}" ;;
 	"release create "*|"release edit "*|"release upload "*) echo "$*" >> actions ;;
 	"release view "*)
 		jq -n --argjson assets "$MOCK_ASSETS" '{
@@ -54,17 +56,7 @@ case "$*" in
 	*) echo "Unexpected command $*" >&2; exit 13 ;;
 esac
 GH
-cat > mock/xcrun <<'VALIDATE'
-#!/bin/bash
-[[ "$1" == stapler && "$2" == validate ]] || exit 1
-echo stapler >> actions
-VALIDATE
-cat > mock/spctl <<'ASSESS'
-#!/bin/bash
-[[ "$1" == --assess ]] || exit 1
-echo assess >> actions
-ASSESS
-chmod +x Scripts/verify-release.sh mock/gh mock/git mock/xcrun mock/spctl
+chmod +x Scripts/verify-release.sh mock/gh mock/git
 export PATH="$ROOT/mock:$PATH"
 [[ "$(command -v gh)" == "$ROOT/mock/gh" && "$(command -v git)" == "$ROOT/mock/git" ]]
 unset GH_TOKEN GITHUB_TOKEN DISKBOP_VERSION DISKBOP_DIST DISKBOP_PRIVATE_ONLY
@@ -77,6 +69,7 @@ export MOCK_ASSETS
 : > actions
 Scripts/github-release.sh --check > notes
 grep -q 'build 2026121501' notes
+grep -q 'This test build has no Apple notarization' notes
 [[ ! -s actions ]]
 Scripts/github-release.sh --draft > output
 grep -q '^release create v2026.12.15 --draft --prerelease --target test-commit' actions
@@ -95,13 +88,28 @@ reject() {
 	fi
 }
 reject --publish
+HAS_NOTARY=true reject --draft
+BAD_PACKAGE=1 HAS_SIGNING_CERT=true HAS_NOTARY=true reject --draft
+HAS_SIGNING_CERT=true Scripts/github-release.sh --check > notes
+grep -q 'timestamped Developer ID' notes
+grep -q 'has not been notarized by Apple' notes
+HAS_SIGNING_CERT=true HAS_NOTARY=true Scripts/github-release.sh --check > notes
+grep -q 'notarized by Apple' notes
+SIGNED_DRAFT="$(jq '.[0][0].body="<!-- diskbop:developer-id -->"' <<< "$STATE")"
+NOTARIZED_DRAFT="$(jq '.[0][0].body="<!-- diskbop:notarized -->"' <<< "$STATE")"
+STATE="$SIGNED_DRAFT" reject --draft
+STATE="$NOTARIZED_DRAFT" reject --draft
+STATE="$NOTARIZED_DRAFT" HAS_SIGNING_CERT=true reject --draft
+: > actions
+if CURRENT_STATE="$SIGNED_DRAFT" Scripts/github-release.sh --draft > output 2>&1; then exit 1; fi
+grep -q 'The draft changed' output
+if grep -q '^release ' actions; then exit 1; fi
 TAG_SHA=test-commit HAS_SIGNING_CERT=true HAS_NOTARY=true reject --publish
 TAG_SHA=test-commit GITHUB_REF=refs/tags/v2026.12.15 GITHUB_EVENT_NAME=push reject --publish
 : > actions
 TAG_SHA=test-commit GITHUB_REF=refs/tags/v2026.12.15 GITHUB_EVENT_NAME=push HAS_SIGNING_CERT=true HAS_NOTARY=true \
 	Scripts/github-release.sh --publish > output
-grep -qx 'stapler' actions
-grep -qx 'assess' actions
+grep -qx 'verify true true' actions
 grep -q '^release edit v2026.12.15 --verify-tag .*--prerelease=false --draft=false' actions
 TAG_SHA=wrong-commit reject --draft
 STATE='[[{"tag_name":"v2026.12.15","id":13,"draft":false}]]' reject --draft

@@ -16,6 +16,15 @@ struct SettingsView: View {
 
     let model: AppModel
     @Bindable private var settings: Settings
+    @State private var selectedPane = Pane.general
+
+    private enum Pane: String, CaseIterable {
+        case general = "General"
+        case browsing = "Browsing"
+        case scanning = "Scanning"
+        case history = "History"
+        case storage = "Storage"
+    }
 
     init(model: AppModel) {
         self.model = model
@@ -23,17 +32,23 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        TabView {
-            pane { general }
-                .tabItem { Label("General", systemImage: "gearshape") }
-            pane { browsing }
-                .tabItem { Label("Browsing", systemImage: "list.bullet") }
-            pane { scanning }
-                .tabItem { Label("Scanning", systemImage: "speedometer") }
-            pane { history }
-                .tabItem { Label("History", systemImage: "clock.arrow.circlepath") }
-            StorageSettings(model: model)
-                .tabItem { Label("Storage", systemImage: "internaldrive") }
+        VStack(spacing: 0) {
+            Picker("Settings", selection: $selectedPane) {
+                ForEach(Pane.allCases, id: \.self) { pane in
+                    Text(pane.rawValue).tag(pane)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 22)
+            .padding(.top, 16)
+            switch selectedPane {
+            case .general: pane { general }
+            case .browsing: pane { browsing }
+            case .scanning: pane { scanning }
+            case .history: pane { history }
+            case .storage: StorageSettings(model: model)
+            }
         }
         .frame(width: 520, height: 430)
         .background { WindowBackground() }
@@ -62,13 +77,13 @@ struct SettingsView: View {
     @ViewBuilder
     private var general: some View {
         section("Moving things to the Trash") {
-            row("Ask before moving to the Trash") {
+            row("Confirm the Trash keyboard shortcut") {
                 Toggle("", isOn: $settings.confirmsBeforeTrash).toggleStyle(.switch).labelsHidden()
             }
             note(settings.confirmsBeforeTrash
-                ? "You will be asked to confirm, with a list of what is about to move."
-                : "Items will go straight to the Trash. They can still be put back from there — "
-                    + "DiskBop never deletes anything outright.")
+                ? "Check the selected item before the shortcut moves it to the Trash."
+                : "The shortcut moves files to the Trash immediately. Folders and the Move to Trash "
+                    + "menu action always ask for confirmation.")
         }
         section("Starting up") {
             LaunchAtLoginToggle()
@@ -124,9 +139,8 @@ struct SettingsView: View {
             }
             .labelsHidden()
             .pickerStyle(.radioGroup)
-            note("Automatic reads a solid-state disk with several workers and a hard disk with "
-                + "one, because several readers on one spinning head turn a steady walk into a "
-                + "seek storm. Full speed never overrides that.")
+            note("Automatic scans several folders at once on an SSD. On a spinning hard drive, "
+                + "DiskBop reads one folder at a time to reduce head movement, even at full speed.")
         }
         section("Limits") {
             row("Stop after") {

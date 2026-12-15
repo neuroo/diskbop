@@ -9,7 +9,13 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source Scripts/version.sh
+source Scripts/distribution.sh
 diskbop_parse_version "${DISKBOP_VERSION:-$(cat VERSION)}"
+
+if [[ "${HAS_NOTARY:-false}" == true && "${HAS_SIGNING_CERT:-false}" != true ]]; then
+	echo "Notarization requires Developer ID signing." >&2
+	exit 1
+fi
 
 DIST="${DISKBOP_DIST:-dist}"
 DMG="$DIST/DiskBop-$MARKETING_VERSION.dmg"
@@ -94,6 +100,7 @@ cleanup_mount() {
 		exit 1
 	fi
 	[[ ! -d "$VOLUME" ]] || rmdir "$VOLUME"
+	rm -rf "$MOUNT_ROOT/zip"
 	rm -f "$MOUNT_ROOT/attach.plist" "$IMAGE"
 	rmdir "$MOUNT_ROOT"
 }
@@ -122,6 +129,25 @@ fi
 
 echo "==> App"
 check_zip_payload "$APP"
+if [[ "${HAS_SIGNING_CERT:-false}" == true ]]; then
+	# Check the actual two copies, including the signatures and tickets
+	# reconstructed from the ZIP. A local build folder is never a substitute.
+	echo "==> Developer ID"
+	mkdir "$MOUNT_ROOT/zip"
+	ditto -x -k "$ZIP" "$MOUNT_ROOT/zip"
+	ZIP_APP="$MOUNT_ROOT/zip/DiskBop.app"
+	diskbop_check_app "$APP"
+	diskbop_check_app "$ZIP_APP"
+	diskbop_check_signature "$DMG" info.neuroo.DiskBop.dmg
+	diff -qr "$APP" "$ZIP_APP"
+	pass "identical app contents in both downloads"
+	if [[ "${HAS_NOTARY:-false}" == true ]]; then
+		echo "==> Apple tickets and Gatekeeper"
+		diskbop_check_ticket "$APP"
+		diskbop_check_ticket "$ZIP_APP"
+		diskbop_check_ticket "$DMG"
+	fi
+fi
 if codesign --verify --deep --strict "$APP" 2>/dev/null; then
 	pass "signature valid"
 else

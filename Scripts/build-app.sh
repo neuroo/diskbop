@@ -125,7 +125,7 @@ printf 'APPL????' > "$CONTENTS/PkgInfo"
 
 # --------------------------------------------------------------------- sign
 
-echo "==> Signing with identity: $IDENTITY"
+echo "==> Signing app and helper"
 SIGN_FLAGS=(--force --identifier "$BUNDLE_ID")
 if [[ "$DISKBOP_SANDBOX" == "1" ]]; then
 	SIGN_FLAGS+=(--entitlements "$ROOT/App/DiskBop.entitlements")

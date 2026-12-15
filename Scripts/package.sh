@@ -2,8 +2,8 @@
 #
 # package.sh -- wrap dist/DiskBop.app into a .zip and a .dmg for release.
 #
-# Run Scripts/build-app.sh first. Signing and notarisation are the caller's:
-# this only packages what is already there.
+# Use the same CODESIGN_IDENTITY as build-app.sh to sign the disk image.
+# For distribution, run the notary script to staple the app before packaging.
 #
 set -euo pipefail
 
@@ -20,7 +20,7 @@ DMG="dist/DiskBop-$MARKETING_VERSION.dmg"
 
 trap 'rm -rf "$STAGE"' EXIT
 rm -f dist/SHA256SUMS "$ZIP" "$DMG"
-cp -R "$APP" "$STAGE/"
+ditto "$APP" "$STAGE/DiskBop.app"
 ln -s /Applications "$STAGE/Applications"
 
 echo "==> $ZIP"
@@ -28,14 +28,19 @@ echo "==> $ZIP"
 ditto -c -k --keepParent --sequesterRsrc "$APP" "$ZIP"
 
 echo "==> $DMG"
-# The volume name is a fixed string with no version in it, so the window
-# layout committed for it keeps working from one release to the next.
 hdiutil create \
 	-volname "DiskBop" \
 	-srcfolder "$STAGE" \
 	-ov -format UDZO \
 	-quiet \
 	"$DMG"
+
+if [[ "${CODESIGN_IDENTITY:--}" != "-" ]]; then
+	echo "==> Signing the disk image"
+	codesign --force --sign "$CODESIGN_IDENTITY" --timestamp \
+		--identifier info.neuroo.DiskBop.dmg "$DMG"
+	codesign --verify --strict "$DMG"
+fi
 
 (cd dist && shasum -a 256 "${DMG#dist/}" "${ZIP#dist/}") > "$STAGE/checksums"
 mv "$STAGE/checksums" dist/SHA256SUMS

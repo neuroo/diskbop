@@ -201,14 +201,14 @@ struct ScreenshotTests {
     func menuScreen() async throws {
         let model = AppModel(settings: .temporary())
         model.adopt(SampleDisks.overview())
-        try await renderMenu(model, height: 398, named: "04-menu")
+        try await renderMenu(model, named: "04-menu")
     }
 
-    func renderMenu(_ model: AppModel, height: CGFloat, named name: String) async throws {
+    func renderMenu(_ model: AppModel, named name: String) async throws {
+        let menu = MenuContent(model: model).frame(width: 300).background(Palette.surface)
+        let height = NSHostingView(rootView: menu).fittingSize.height.rounded(.up)
         try await renderBoth(
-            MenuContent(model: model)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .background(Palette.surface),
+            menu,
             size: CGSize(width: 300, height: height),
             named: name
         )
@@ -330,13 +330,7 @@ struct ScreenshotTests {
     @Test("the menu bar popover with a forecast", .enabled(if: isEnabled))
     func menuWeather() async throws {
         let model = SampleDisks.model()
-        try await renderBoth(
-            MenuContent(model: model)
-                .frame(width: 360)
-                .background { WindowBackground() },
-            size: CGSize(width: 360, height: 520),
-            named: "17-menu-weather"
-        )
+        try await renderMenu(model, named: "17-menu-weather")
     }
 
     @Test("the year in files", .enabled(if: isEnabled))
@@ -355,14 +349,21 @@ struct ScreenshotTests {
         let model = SampleDisks.model()
         try await renderBoth(
             SettingsView(model: model),
-            size: CGSize(width: 460, height: 500),
+            size: CGSize(width: 520, height: 430),
             named: "10-settings"
         )
     }
 
     @Test("about", .enabled(if: isEnabled))
     func aboutScreen() async throws {
-        try await renderBoth(AboutView(), size: CGSize(width: 400, height: 560), named: "05-about")
+        // SwiftPM's test runner has its own bundle, without the app version.
+        let versionFile = URL(filePath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appending(path: "VERSION")
+        let version = try String(contentsOf: versionFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let about = AboutView(version: version)
+        let size = NSHostingView(rootView: about).fittingSize
+        try await renderBoth(about, size: size, named: "05-about")
     }
 }
 
@@ -401,7 +402,7 @@ extension ScreenshotTests {
         model.select(.disks)
         try await renderBoth(
             MainWindow(model: model),
-            size: CGSize(width: 1120, height: 720),
+            size: CGSize(width: 1120, height: 832),
             named: "01-your-disks"
         )
     }

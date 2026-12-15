@@ -56,7 +56,10 @@ struct ScreenshotTests {
         hosting.layoutSubtreeIfNeeded()
         // SwiftUI settles its own layout on the run loop, so lazy rows exist
         // only after it has had a turn.
-        try await Task.sleep(for: .milliseconds(350))
+        // The media grid appears before its cross-disk matches and counts.
+        // Allow both passes to finish on a busy machine.
+        let media = name.contains("-media") || name.hasPrefix("25-sources")
+        try await Task.sleep(for: .milliseconds(media ? 900 : 350))
         hosting.layoutSubtreeIfNeeded()
 
         guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {

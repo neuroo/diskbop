@@ -171,8 +171,9 @@ struct AgentUpkeepTests {
         let now = ContinuousClock.now
         let count = 5_000_000
         pacing.finishedBatch(entries: count, now: now)
-        #expect(pacing.delay(entries: count, fullScan: false, now: now) == .seconds(10))
-        #expect(pacing.delay(entries: count, fullScan: false, now: now + .seconds(3)) == .seconds(7))
+        #expect(pacing.delay(entries: count, fullScan: false, now: now) == .seconds(4))
+        #expect(pacing.delay(entries: count, fullScan: false, now: now + .seconds(1)) == .seconds(3))
+        #expect(pacing.delay(entries: count, fullScan: false, now: now + .seconds(3)) == .seconds(2))
         #expect(pacing.delay(entries: count, fullScan: false, now: now + .seconds(30)) == .seconds(2))
         #expect(pacing.remaining(fullScan: true, now: now) == .zero)
         pacing.finishedBatch(entries: 2_000, now: now)

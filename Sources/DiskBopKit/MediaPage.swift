@@ -83,6 +83,6 @@ struct MediaPage: Sendable {
         let run = set.run(query, in: index, twins: twins, disk: disk)
         guard query.isNarrowed else { return (run, events) }
         let kept = Set(run.items.map(\.node))
-        return (run, events.compactMap { $0.narrowed(to: kept) })
+        return (run, events.compactMap { $0.narrowed(to: kept, in: index) })
     }
 }

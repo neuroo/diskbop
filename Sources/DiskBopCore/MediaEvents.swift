@@ -74,11 +74,36 @@ public enum MediaEvents {
         /// for every chip meant sorting two hundred thousand items on each
         /// click. Narrowing is a set lookup, and it is also what lets a
         /// heading say "41 of 412" rather than looking like a smaller trip.
-        public func narrowed(to kept: Set<Int32>) -> Self? {
+        public func narrowed(to kept: Set<Int32>, in inventory: Inventory? = nil) -> Self? {
             let surviving = nodes.filter { kept.contains($0) }
             guard !surviving.isEmpty else { return nil }
+            if let inventory, surviving.count < nodes.count {
+                var bytes: Int64 = 0
+                var videoCount = 0
+                for node in surviving {
+                    let at = Int(node)
+                    guard at > 0, at < inventory.count else { return nil }
+                    bytes += inventory.allocatedSize[at]
+                    if inventory.fileKind(of: at) == .video { videoCount += 1 }
+                }
+                // The most common camera and folder in the unfiltered event
+                // may not occur in the visible subset at all.
+                return Self(
+                    id: id,
+                    grouping: grouping,
+                    from: from,
+                    to: to,
+                    nodes: surviving,
+                    photos: surviving.count - videoCount,
+                    videos: videoCount,
+                    allocated: bytes,
+                    camera: nil,
+                    folder: nil,
+                    ofTotal: ofTotal ?? nodes.count
+                )
+            }
             var narrowed = self
-            narrowed.ofTotal = nodes.count
+            narrowed.ofTotal = ofTotal ?? nodes.count
             narrowed.nodes = surviving
             return narrowed
         }

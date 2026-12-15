@@ -246,11 +246,15 @@ struct NarrowedEventTests {
         var query = MediaQuery()
         query.lens = .videos
         let kept = Set(set.run(query, in: inventory).items.map(\.node))
-        let narrowed = whole.compactMap { $0.narrowed(to: kept) }
+        let narrowed = whole.compactMap { $0.narrowed(to: kept, in: inventory) }
         let event = try #require(narrowed.first)
         #expect(event.count == 1)
         #expect(event.ofTotal == 9)
-        #expect(event.subtitle.hasPrefix("1 of 9 · "))
+        #expect(event.subtitle.hasPrefix("1 of 9 · 1 video · "))
+        #expect(event.photos == 0 && event.videos == 1)
+        let clip = try #require(kept.first)
+        #expect(event.allocated == inventory.allocatedSize[Int(clip)])
+        #expect(whole.first?.photos == 8)
     }
 }
 

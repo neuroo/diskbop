@@ -2,7 +2,7 @@
 
 # DiskBop in pictures
 
-These 47 views use fictional disks and files in the real Mac app. Each section
+These 48 views use fictional disks and files in the real Mac app. Each section
 includes full-resolution images in both appearances.
 
 [Disks and access](#disks-and-access) · [Files and history](#files-and-history) · [AI and coding](#ai-and-coding) · [Photos and video](#photos-and-video) · [Review and transfer](#review-and-transfer) · [Settings and artwork](#settings-and-artwork)
@@ -80,7 +80,9 @@ A cache, a model and an active project have different costs to replace. Inspect 
 
 ## Photos and video
 
-Filter a shoot by date, size or source. In the single-item view, use the arrow keys to browse, Space to choose and K to mark an item as seen. The sample library has fictional paths, so the previews are placeholders.
+Filter a shoot by date, size or source. Choose **More filters** for items you haven’t opened in a year or files that may also be on another disk. The active filter stays visible as you resize the window.
+
+In the single-item view, use the arrow keys to browse, Space to choose and K to mark an item as seen. The sample library has fictional paths, so the previews are placeholders.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../img/screenshots-v2/19-media-dark.png">
@@ -90,6 +92,7 @@ Filter a shoot by date, size or source. In the single-item view, use the arrow k
 | View | Light | Dark |
 | --- | --- | --- |
 | Browse by event | [Light](../img/screenshots-v2/19-media-light.png) | [Dark](../img/screenshots-v2/19-media-dark.png) |
+| Check possible copies in a narrow window | [Light](../img/screenshots-v2/46-media-filter-light.png) | [Dark](../img/screenshots-v2/46-media-filter-dark.png) |
 | Expand a burst | [Light](../img/screenshots-v2/20-media-bursts-light.png) | [Dark](../img/screenshots-v2/20-media-bursts-dark.png) |
 | Browse without Spotlight metadata | [Light](../img/screenshots-v2/21-media-no-spotlight-light.png) | [Dark](../img/screenshots-v2/21-media-no-spotlight-dark.png) |
 | Group media by source | [Light](../img/screenshots-v2/25-sources-light.png) | [Dark](../img/screenshots-v2/25-sources-dark.png) |

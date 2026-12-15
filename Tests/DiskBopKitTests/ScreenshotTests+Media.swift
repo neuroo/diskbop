@@ -44,6 +44,18 @@ extension ScreenshotTests {
         )
     }
 
+    @Test("a long media filter in the narrowest window", .enabled(if: isEnabled))
+    func mediaFilter() async throws {
+        let model = SampleDisks.model()
+        model.tab = .media
+        model.mediaQuery.lens = .alsoElsewhere
+        try await renderBoth(
+            MainWindow(model: model),
+            size: CGSize(width: 900, height: 680),
+            named: "46-media-filter"
+        )
+    }
+
     @Test("the reel on a disk Spotlight hasn't indexed", .enabled(if: isEnabled))
     func mediaWithoutSpotlight() async throws {
         let model = SampleDisks.model()

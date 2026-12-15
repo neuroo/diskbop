@@ -60,7 +60,7 @@ public enum MediaLens: String, Sendable, CaseIterable, Identifiable {
         case .onlyInCloud:
             "These take no room on this disk."
         case .alsoElsewhere:
-            "Same name, size and date, not compared contents."
+            "Matches use the name, size and modification date. Check the contents before removing a file."
         default:
             nil
         }

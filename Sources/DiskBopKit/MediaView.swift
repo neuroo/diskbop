@@ -28,7 +28,7 @@ struct MediaView: View {
     /// rather than causing them to be worked out again.
     @State private var wholeEvents: [MediaEvents.Event] = []
     @State private var events: [MediaEvents.Event] = []
-    /// "All 8 are also on Travel backup" per event, worked out with the events
+    /// Cross-disk matches per event, worked out with the events
     /// themselves. Each one asks about every item in its event, so doing it in
     /// the heading meant four hundred twin lookups a redraw.
     @State private var elsewhere: [String: String] = [:]
@@ -201,21 +201,10 @@ struct MediaView: View {
     }
 
     private var lenses: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                ForEach(MediaLens.allCases) { lens in
-                    LensChip(
-                        lens: lens,
-                        isOn: query.lens == lens,
-                        count: counts[lens]
-                    ) {
-                        var updated = query
-                        updated.lens = lens
-                        model.mediaQuery = updated
-                    }
-                }
-            }
-            .padding(.vertical, 1)
+        MediaFilters(selected: query.lens, counts: counts) { lens in
+            var updated = query
+            updated.lens = lens
+            model.mediaQuery = updated
         }
     }
 
@@ -345,6 +334,59 @@ struct MediaView: View {
     }
 }
 
+/// Keep every choice reachable without a sideways scroll, even when counts
+/// grow to seven digits. The menu always names the active overflow filter.
+struct MediaFilters: View {
+    let selected: MediaLens
+    let counts: [MediaLens: Int]
+    let choose: (MediaLens) -> Void
+
+    static let primary: [MediaLens] = [.all, .videos, .photos, .screenshots, .screenRecordings, .bursts]
+    static let compact: [MediaLens] = [.all, .videos, .photos]
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row(Self.primary)
+            row(Self.compact)
+            row([])
+        }
+        .padding(.vertical, 1)
+    }
+
+    private func row(_ visible: [MediaLens]) -> some View {
+        let overflow = MediaLens.allCases.filter { !visible.contains($0) }
+        return HStack(spacing: 7) {
+            ForEach(visible) { lens in
+                LensChip(lens: lens, isOn: selected == lens, count: counts[lens]) { choose(lens) }
+            }
+            FilterMenu(
+                title: visible.isEmpty ? "Filter" : "More filters",
+                value: title(for: selected),
+                isActive: overflow.contains(selected)
+            ) {
+                ForEach(overflow) { lens in
+                    Button {
+                        choose(lens)
+                    } label: {
+                        if lens == selected {
+                            Label(title(for: lens), systemImage: "checkmark")
+                        } else {
+                            Text(title(for: lens))
+                        }
+                    }
+                    .disabled(lens != .all && (counts[lens] ?? 0) == 0)
+                }
+            }
+        }
+        .fixedSize()
+    }
+
+    private func title(for lens: MediaLens) -> String {
+        guard let count = counts[lens], count > 0 else { return lens.label }
+        return "\(lens.label)  \(count.formatted())"
+    }
+}
+
 /// One lens, with what it would show.
 private struct LensChip: View {
     let lens: MediaLens
@@ -374,6 +416,7 @@ private struct LensChip: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
         .disabled((count ?? 0) == 0 && lens != .all)
     }
 }

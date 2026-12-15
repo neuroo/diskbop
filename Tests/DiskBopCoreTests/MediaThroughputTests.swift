@@ -76,7 +76,7 @@ extension ThroughputTests {
             var query = MediaQuery()
             query.lens = .videos
             let kept = Set(set.run(query, in: inventory).items.map(\.node))
-            _ = whole.compactMap { $0.narrowed(to: kept) }
+            _ = whole.compactMap { $0.narrowed(to: kept, in: inventory) }
         }
         measure("the whole first paint", budget: 100) {
             let painted = MediaSet.of(inventory, children: children, table: table)

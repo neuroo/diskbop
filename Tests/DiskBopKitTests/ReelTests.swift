@@ -6,6 +6,7 @@
 //  choosing in one place and choosing in another are the same list.
 //
 
+import SwiftUI
 import Testing
 import DiskBopFixtures
 @testable import DiskBopCore
@@ -15,7 +16,21 @@ import DiskBopFixtures
 @Suite("The Reel")
 struct ReelTests {
 
-    @Test("An event says how much of it is already on another disk")
+    @Test("Media filters fit a compact window with any selection and seven-digit counts")
+    func mediaFilterWidths() {
+        let counts = Dictionary(uniqueKeysWithValues: MediaLens.allCases.map { ($0, 4_999_999) })
+        for selected in MediaLens.allCases {
+            let filters = MediaFilters(selected: selected, counts: counts) { _ in }
+            let controller = NSHostingController(rootView: filters)
+            for width: CGFloat in [480, 657, 877] {
+                let fit = controller.sizeThatFits(in: CGSize(width: width, height: 100))
+                #expect(fit.width > 0 && fit.width <= width)
+                #expect(fit.height > 0 && fit.height <= 36)
+            }
+        }
+    }
+
+    @Test("An event states which file attributes matched on another disk")
     func theSentence() throws {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
@@ -27,7 +42,7 @@ struct ReelTests {
         // Only the other disk needs a table, even when every item matches.
         disk.twins = nil
         let sentence = try #require(model.elsewhereSentence(for: event, on: disk))
-        #expect(sentence.hasPrefix("All \(event.count) are also on "))
+        #expect(sentence.hasPrefix("\(event.count) of \(event.count) match by name, size and date on "))
         #expect(sentence.contains("last seen"))
     }
 
@@ -48,7 +63,7 @@ struct ReelTests {
         #expect(model.elsewhereSentence(for: event, on: disk) == nil)
     }
 
-    @Test("Partly elsewhere says how many, and how many are not")
+    @Test("A partial match reports both the number of matches and the total")
     func partial() throws {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
@@ -71,8 +86,11 @@ struct ReelTests {
         let set = ModelFixtures.mediaSet(on: disk, in: model)
         let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
         let event = try #require(events.first { $0.grouping == .run })
-        let sentence = model.elsewhereSentence(for: event, on: disk)
-        #expect(sentence?.contains(" are not.") == true)
+        let sentence = try #require(model.elsewhereSentence(for: event, on: disk))
+        let matched = event.nodes.filter { !inventory.name(of: Int($0)).hasPrefix("IMG_22") }.count
+        #expect(matched > 0 && matched < event.count)
+        #expect(sentence.hasPrefix("\(matched) of \(event.count) match"))
+        #expect(sentence.contains("by name, size and date"))
     }
 
     @Test("Choosing in Sift and ticking in the grid are the same list")

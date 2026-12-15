@@ -128,11 +128,11 @@ before removing files it may still be using.
 | --- | --- |
 | Find what grew this week | [Changes](docs/screenshots.md#files-and-history) to compare saved readings and open the folders that grew. |
 | See what’s on a disconnected drive | [Disk library](docs/screenshots.md#disks-and-access) to check a last scan or open a saved map. |
-| Clear out old recordings | [Media](docs/screenshots.md#photos-and-video) to browse photos and videos by date, size or source. |
+| Clear out old recordings | [Media](docs/screenshots.md#photos-and-video) to sort by size and find videos you haven’t opened in a year. |
 | Check whether two files have the same contents | [Duplicates](docs/screenshots.md#review-and-transfer) to compare eligible local files. **Compare** across disks uses name, size and date only. |
 | Unlock an encrypted disk | [Open Disk Utility](docs/screenshots.md#disks-and-access) to unlock it in macOS. DiskBop never asks for the password. |
 
-[Browse all 47 screens in light and dark mode →](docs/screenshots.md)
+[Browse all 48 screens in light and dark mode →](docs/screenshots.md)
 
 ## Privacy and performance
 

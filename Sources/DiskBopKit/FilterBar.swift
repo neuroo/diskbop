@@ -257,7 +257,7 @@ struct FilterBar: View {
 /// views: a borderless `Menu` on macOS renders only the first element of a
 /// composed label, which quietly reduced every one of these to its title and
 /// hid what the filter was actually set to.
-private struct FilterMenu<Content: View>: View {
+struct FilterMenu<Content: View>: View {
     let title: String
     let value: String
     let isActive: Bool

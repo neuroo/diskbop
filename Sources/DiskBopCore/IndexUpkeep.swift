@@ -48,7 +48,7 @@ public enum IndexUpkeep {
         public mutating func finishedBatch(entries: Int, now: ContinuousClock.Instant = .now) {
             // Only sustained traffic on a large index pays this delay.
             // The first event after a quiet spell uses the normal debounce.
-            nextBatch = now.advanced(by: .seconds(min(10, max(0, entries / 500_000))))
+            nextBatch = now.advanced(by: .seconds(min(4, max(0, entries / 500_000))))
         }
 
         public func remaining(fullScan: Bool, now: ContinuousClock.Instant = .now) -> Duration {

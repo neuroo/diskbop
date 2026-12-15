@@ -181,7 +181,8 @@ struct MediaGrid: View {
                             model: model,
                             disk: disk,
                             event: event,
-                            elsewhere: elsewhere[event.id]
+                            elsewhere: event.ofTotal == nil || event.ofTotal == event.count
+                                ? elsewhere[event.id] : nil
                         )
                     }
                 }
@@ -295,8 +296,7 @@ struct EventHeading: View {
     let model: AppModel
     let disk: Disk
     let event: MediaEvents.Event
-    /// "All 8 are also on Travel backup, last seen 10 September." Absent when
-    /// nothing matches, because absence of a twin is not evidence of anything.
+    /// Never show a whole-event match count for a filtered subset.
     var elsewhere: String?
 
     var body: some View {
@@ -333,13 +333,14 @@ struct EventHeading: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            Button("Choose all \(event.count)") { model.choose(event.nodes, on: disk) }
+            Button("Choose \(event.count)") { model.choose(event.nodes, on: disk) }
                 .buttonStyle(.bopQuiet)
-            Button("Sift this event") { model.sift(event.nodes, on: disk) }
+            Button("Sift") { model.sift(event.nodes, on: disk) }
                 .buttonStyle(.bopQuiet)
-            Button("Move this event to a disk…") { model.offload(event.nodes, on: disk) }
+            Button("Move to a disk…") { model.offload(event.nodes, on: disk) }
                 .buttonStyle(.bopQuiet)
                 .disabled(!model.canOffload(from: disk))
         }
+        .fixedSize()
     }
 }

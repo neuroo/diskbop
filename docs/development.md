@@ -65,7 +65,7 @@ directory metadata in batches and stores names in packed bytes with numeric
 fields in columns. A child index supports folder navigation. Filesystem events
 refresh watched folders, with a new scan when changes are ambiguous.
 
-On busy disks, consecutive updates are grouped for up to ten seconds.
+On busy disks, consecutive updates are grouped for up to four seconds.
 If macOS repeatedly drops file events, the next automatic full scan waits
 according to the last scan’s size and duration, up to five minutes. A manual
 rescan skips this delay. Background writes are limited to one index per

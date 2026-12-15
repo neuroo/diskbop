@@ -254,7 +254,7 @@ struct SiftState {
 @MainActor
 extension AppModel {
 
-    /// "412 of 412 are also on Blue Lacie, last seen 3 June."
+    /// "412 of 412 match by name, size and date on Blue Lacie, last seen 3 June."
     ///
     /// The sentence the whole Reel exists for: it is the fear that stops every
     /// cleanup, answered with a fact about names, sizes and dates, labelled as
@@ -297,11 +297,9 @@ extension AppModel {
         let seen = best.lastSeen.map {
             ", last seen \($0.formatted(.dateTime.day().month(.wide)))"
         } ?? ""
-        if best.count == event.count {
-            return "All \(event.count) are also on \(best.name)\(seen)."
-        }
-        return "\(best.count) of \(event.count) are also on \(best.name)\(seen); "
-            + "\(event.count - best.count) are not."
+        let count = event.count == 1 ? "1 file" : "\(best.count) of \(event.count)"
+        let verb = best.count == 1 ? "matches" : "match"
+        return "\(count) \(verb) by name, size and date on \(best.name)\(seen)."
     }
 
     /// Adds every item in an event to the review list. A button somebody

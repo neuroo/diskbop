@@ -3,8 +3,8 @@
 //  DiskBopKitTests
 //
 
+import CoreGraphics
 import Foundation
-import SwiftUI
 import Testing
 @testable import DiskBopCore
 @testable import DiskBopKit
@@ -142,13 +142,7 @@ extension ScreenshotTests {
         let index = try #require(disk.inventory)
         let children = try #require(disk.childIndex)
         _ = await model.loadTools(on: disk, inventory: index, children: children)
-        try await renderBoth(
-            MenuContent(model: model)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .background(Palette.surface),
-            size: CGSize(width: 300, height: 412),
-            named: "39-ai-menu"
-        )
+        try await renderMenu(model, height: 412, named: "39-ai-menu")
     }
 
     private func allAgentFiles(

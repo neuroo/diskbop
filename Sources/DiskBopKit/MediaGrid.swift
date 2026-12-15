@@ -189,7 +189,8 @@ struct MediaGrid: View {
             .padding(.vertical, 14)
         }
         .onAppear { thumbnails.setSerial(disk.volume.mediaKind == .rotational) }
-        .onDisappear { thumbnails.cancelAll() }
+        .onChange(of: model.underMemoryPressure) { _, low in if low { thumbnails.clear() } }
+        .onDisappear { thumbnails.clear() }
         .overlay(alignment: .topTrailing) {
             Button(isShowingDetails ? "Hide info" : "Info") { isShowingDetails.toggle() }
                 .buttonStyle(.bopQuiet)

@@ -8,7 +8,7 @@
 //  somebody decides about it.
 //
 
-import SwiftUI
+import CoreGraphics
 import Testing
 @testable import DiskBopCore
 @testable import DiskBopKit
@@ -65,8 +65,7 @@ extension ScreenshotTests {
         let media = ModelFixtures.mediaSet(on: disk, in: model)
         model.sift(media.items.map(\.node), on: disk)
         try await renderBoth(
-            SiftView(model: model, disk: disk, inventory: inventory)
-                .frame(width: 900, height: 620),
+            SiftView(model: model, disk: disk, inventory: inventory),
             size: CGSize(width: 900, height: 620),
             named: "22-sift"
         )

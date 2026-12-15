@@ -201,12 +201,16 @@ struct ScreenshotTests {
     func menuScreen() async throws {
         let model = AppModel(settings: .temporary())
         model.adopt(SampleDisks.overview())
+        try await renderMenu(model, height: 398, named: "04-menu")
+    }
+
+    func renderMenu(_ model: AppModel, height: CGFloat, named name: String) async throws {
         try await renderBoth(
             MenuContent(model: model)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .background(Palette.surface),
-            size: CGSize(width: 300, height: 398),
-            named: "04-menu"
+            size: CGSize(width: 300, height: height),
+            named: name
         )
     }
 

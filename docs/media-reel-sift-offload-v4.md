@@ -222,13 +222,12 @@ from review, Return opens the focused item in Sift, ⌘Y opens the Quick Look
 panel, ⌘I toggles the details panel, Backspace asks to move the focused item to
 the Trash through the existing confirmation. Double-click opens Sift.
 
-**Thumbnails.** Requested from `QLThumbnailGenerator` only for cells on screen
-plus one row either side, at twice the cell size, cancelled when a cell
-scrolls away, and kept in a memory cache capped at 200 MB or 2,000 images,
-whichever comes first. Never written to disk. Never requested for a dataless
-item. On a spinning disk (`MediaProbe`), requests are issued one at a time in
-scroll order rather than in parallel, so the Reel does not turn the drive into
-a seek storm; the header says "Loading previews one at a time on a hard disk."
+**Thumbnails.** Visible cells share Quick Look requests for the same file and
+size. Scrolling away cancels work once the last cell leaves. Each cache holds
+at most 48 MiB of decoded pixel rows or 384 images. A memory-pressure signal
+clears the cache and suspends new requests. DiskBop never saves the thumbnails
+to disk. Cloud-only items and disconnected drives have no previews. A hard
+disk loads one image at a time. Other disks load up to four at once.
 
 ### Details panel
 

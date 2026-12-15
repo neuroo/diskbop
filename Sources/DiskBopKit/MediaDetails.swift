@@ -112,8 +112,8 @@ struct MediaDetails: View {
         .frame(width: 280)
         .contextMenu { ItemCommands(actions: ItemActions(model, disk, inventory, node)) }
         .background(Palette.card)
+        .modifier(ThumbnailRequest(source: thumbnails, key: previewKey, image: $image))
         .task(id: node) {
-            ask()
             sharedPhrase = inventory.sharedStoragePhrase(for: at)
         }
     }
@@ -167,12 +167,8 @@ struct MediaDetails: View {
             }
     }
 
-    private func ask() {
-        image = nil
-        guard !flags.contains(.dataless) else { return }
-        let path = inventory.path(of: at)
-        thumbnails.request(path: path, size: 240, isCloudOnly: false) {
-            image = thumbnails.image(for: Thumbnails.Key(path: path, size: 240))
-        }
+    private var previewKey: Thumbnails.Key? {
+        guard !model.underMemoryPressure else { return nil }
+        return .local(at, in: inventory, on: disk, size: 240)
     }
 }

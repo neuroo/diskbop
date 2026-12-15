@@ -78,6 +78,9 @@ struct ReviewSheet: View {
         .background { WindowBackground() }
         .task(id: current) { await checkSelection(current) }
         .interactiveDismissDisabled(isWorking)
+        .onAppear { thumbnails.setSerial(disk.volume.mediaKind == .rotational) }
+        .onChange(of: model.underMemoryPressure) { _, low in if low { thumbnails.clear() } }
+        .onDisappear { thumbnails.clear() }
     }
 
     private var header: some View {
@@ -125,7 +128,12 @@ struct ReviewSheet: View {
                         // A photo is easier to recognise as a picture than as
                         // a filename, which is the whole reason the Reel
                         // exists.
-                        ReviewThumbnail(item: item, thumbnails: thumbnails)
+                        ReviewThumbnail(
+                            item: item,
+                            thumbnails: thumbnails,
+                            canPreview: !model.underMemoryPressure && disk.volume.isMounted
+                                && !disk.isMap && disk.accessURL != nil
+                        )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.name)
                                 .font(.system(size: 13, weight: .medium))
@@ -291,8 +299,20 @@ private struct OutcomeView: View {
 private struct ReviewThumbnail: View {
     let item: ReviewSelection.Item
     let thumbnails: Thumbnails
+    let canPreview: Bool
 
     @State private var image: NSImage?
+
+    private var previewKey: Thumbnails.Key? {
+        guard canPreview, isMedia else { return nil }
+        return .init(
+            path: item.path,
+            size: 28,
+            fileID: item.fileID,
+            modified: item.modified,
+            logical: item.logical
+        )
+    }
 
     private var isMedia: Bool {
         guard !item.isDirectory, !item.isPackage, !item.isCloudOnly, !item.needsLocalFile else {
@@ -318,11 +338,6 @@ private struct ReviewThumbnail: View {
         }
         .frame(width: 28, height: 28)
         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .task {
-            guard isMedia else { return }
-            thumbnails.request(path: item.path, size: 28, isCloudOnly: item.isCloudOnly) {
-                image = thumbnails.image(for: Thumbnails.Key(path: item.path, size: 28))
-            }
-        }
+        .modifier(ThumbnailRequest(source: thumbnails, key: previewKey, image: $image))
     }
 }

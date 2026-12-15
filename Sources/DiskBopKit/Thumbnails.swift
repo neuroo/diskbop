@@ -6,140 +6,160 @@
 import AppKit
 import QuickLookThumbnailing
 
-/// Previews for what is on screen, and nothing else.
-///
-/// This is one of the two places DiskBop looks inside a file, and the rules
-/// around it are the reason the privacy promise survives having a picture in
-/// it:
-///
-/// - Only for cells on screen and one row either side. Scrolling away cancels.
-/// - Held in memory, capped, and never written to disk.
-/// - Never for a file that lives only in iCloud, because generating a preview
-///   would download it — which is the owner's decision and their bandwidth.
-/// - One at a time on a spinning disk, so the Reel does not turn a hard drive
-///   into a seek storm.
+/// A visible cell owns one subscription. Requests for the same file and
+/// resolution share work, but each cell receives its own completion.
 @MainActor
 final class Thumbnails {
-
-    /// Whichever comes first.
-    static let maximumBytes = 200 * 1_048_576
-    static let maximumImages = 2_000
-
-    private var cache: [Key: NSImage] = [:]
-    private var order: [Key] = []
-    private var bytes = 0
-    private var inFlight: [Key: Task<Void, Never>] = [:]
-    /// On a hard disk, requests are issued one at a time in scroll order.
-    private var isSerial = false
-    private var queue: [Key] = []
+    static let maximumBytes = 48 * 1_048_576
+    static let maximumImages = 384
+    static let parallelRequests = 4
 
     struct Key: Hashable, Sendable {
         let path: String
         let size: Int
+        let fileID: UInt64
+        let modified: Int32
+        let logical: Int64
     }
 
-    /// How many requests have been issued, for the policy tests: the rule that
-    /// a dataless item is never asked about is only worth having if something
-    /// checks it.
+    struct Subscription {
+        fileprivate let key: Key
+        fileprivate let id: UInt64
+    }
+
+    typealias Completion = @MainActor @Sendable (CGImage?) -> Void
+    typealias Cancel = @MainActor () -> Void
+    typealias Loader = @MainActor (Key, @escaping Completion) -> Cancel
+    typealias Ready = @MainActor (NSImage) -> Void
+
+    private struct Job {
+        let id: UInt64
+        var waiting: [UInt64: Ready]
+        var cancel: Cancel?
+    }
+
+    private struct Cached {
+        let image: NSImage
+        let bytes: Int
+    }
+
+    private let load: Loader
+    private var cache: [Key: Cached] = [:]
+    private var order: [Key] = []
+    private(set) var bytes = 0
+    private var jobs: [Key: Job] = [:]
+    private var queue: [Key] = []
+    private var active = 0
+    private var sequence: UInt64 = 0
+    private var maximumActive = parallelRequests
     private(set) var requestCount = 0
 
-    func setSerial(_ serial: Bool) { isSerial = serial }
-
-    func image(for key: Key) -> NSImage? { cache[key] }
-
-    /// Asks for one, unless it is already held, already asked for, or must
-    /// never be asked for at all.
-    func request(
-        path: String,
-        size: CGFloat,
-        scale: CGFloat = 2,
-        isCloudOnly: Bool,
-        onReady: @escaping @MainActor () -> Void
-    ) {
-        guard !isCloudOnly else { return }
-        let key = Key(path: path, size: Int(size))
-        guard cache[key] == nil, inFlight[key] == nil else { return }
-
-        if isSerial, !inFlight.isEmpty {
-            if !queue.contains(key) { queue.append(key) }
-            return
-        }
-        issue(key, size: size, scale: scale, onReady: onReady)
+    init(loader: Loader? = nil) {
+        load = loader ?? Self.quickLook
     }
 
-    private func issue(
-        _ key: Key,
-        size: CGFloat,
-        scale: CGFloat,
-        onReady: @escaping @MainActor () -> Void
-    ) {
-        requestCount += 1
-        let request = QLThumbnailGenerator.Request(
-            fileAt: URL(filePath: key.path),
-            size: CGSize(width: size, height: size),
-            scale: scale,
-            representationTypes: .thumbnail
-        )
-        inFlight[key] = Task { [weak self] in
-            // Keep the Quick Look representation on its callback queue. Only the
-            // immutable pixels cross to the main actor, where AppKit owns the image.
-            let pixels: CGImage? = await withCheckedContinuation { continuation in
-                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { @Sendable result, _ in
-                    continuation.resume(returning: result?.cgImage)
-                }
-            }
-            guard !Task.isCancelled else { return }
-            let image = pixels.map { NSImage(cgImage: $0, size: .zero) }
-            self?.finish(key, image: image, size: size, scale: scale, onReady: onReady)
-        }
+    func setSerial(_ serial: Bool) {
+        maximumActive = serial ? 1 : Self.parallelRequests
+        pump()
     }
 
-    private func finish(
-        _ key: Key,
-        image: NSImage?,
-        size: CGFloat,
-        scale: CGFloat,
-        onReady: @escaping @MainActor () -> Void
-    ) {
-        inFlight[key] = nil
-        if let image {
-            store(image, for: key)
-            onReady()
+    @discardableResult
+    func request(_ key: Key, isCloudOnly: Bool, onReady: @escaping Ready) -> Subscription? {
+        guard !isCloudOnly else { return nil }
+        if let held = cache[key] {
+            onReady(held.image)
+            return nil
         }
-        // On a hard disk the next one starts only now.
-        if isSerial, let next = queue.first {
+        sequence &+= 1
+        let subscription = Subscription(key: key, id: sequence)
+        if jobs[key] == nil {
+            jobs[key] = Job(id: sequence, waiting: [:])
+            queue.append(key)
+        }
+        jobs[key]?.waiting[sequence] = onReady
+        pump()
+        return subscription
+    }
+
+    private func pump() {
+        while active < maximumActive, let key = queue.first {
             queue.removeFirst()
-            issue(next, size: size, scale: scale, onReady: onReady)
+            guard let id = jobs[key]?.id else { continue }
+            requestCount += 1
+            active += 1
+            let cancel = load(key) { [weak self] pixels in
+                self?.finish(key, id: id, pixels: pixels)
+            }
+            if jobs[key]?.id == id { jobs[key]?.cancel = cancel }
         }
     }
 
-    /// Stops asking for one that has scrolled away.
-    func cancel(path: String, size: CGFloat) {
-        let key = Key(path: path, size: Int(size))
-        inFlight[key]?.cancel()
-        inFlight[key] = nil
-        queue.removeAll { $0 == key }
+    private func finish(_ key: Key, id: UInt64, pixels: CGImage?) {
+        // Quick Look can finish after cancellation, even after a new request
+        // for the same path has started.
+        guard let job = jobs[key], job.id == id else { return }
+        jobs[key] = nil
+        active -= 1
+        if let pixels {
+            let image = NSImage(cgImage: pixels, size: .zero)
+            store(image, bytes: pixels.bytesPerRow * pixels.height, for: key)
+            for ready in job.waiting.values { ready(image) }
+        }
+        pump()
     }
 
-    func cancelAll() {
-        for task in inFlight.values { task.cancel() }
-        inFlight.removeAll()
+    func cancel(_ subscription: Subscription?) {
+        guard let subscription else { return }
+        let key = subscription.key
+        guard jobs[key]?.waiting.removeValue(forKey: subscription.id) != nil,
+              jobs[key]?.waiting.isEmpty == true else { return }
+        let job = jobs.removeValue(forKey: key)
+        if let cancel = job?.cancel {
+            active -= 1
+            cancel()
+            pump()
+        } else {
+            queue.removeAll { $0 == key }
+        }
+    }
+
+    func clear() {
+        let pending = jobs.values.compactMap(\.cancel)
+        jobs.removeAll()
         queue.removeAll()
+        active = 0
+        cache.removeAll()
+        order.removeAll()
+        bytes = 0
+        for cancel in pending { cancel() }
     }
 
-    private func store(_ image: NSImage, for key: Key) {
-        let cost = Int(image.size.width * image.size.height * 4)
-        cache[key] = image
-        order.append(key)
-        bytes += cost
-        // Oldest out first. A cap that is never reached is a cap nobody has
-        // tested, so this is the same code path in every session.
-        while bytes > Self.maximumBytes || order.count > Self.maximumImages {
+    /// Charge the decoded pixel rows including padding. AppKit's size in
+    /// points can undercount the backing storage fourfold on Retina displays.
+    private func store(_ image: NSImage, bytes cost: Int, for key: Key) {
+        guard cost <= Self.maximumBytes else { return }
+        while bytes + cost > Self.maximumBytes || order.count >= Self.maximumImages {
             guard let oldest = order.first else { break }
             order.removeFirst()
-            if let dropped = cache.removeValue(forKey: oldest) {
-                bytes -= Int(dropped.size.width * dropped.size.height * 4)
-            }
+            bytes -= cache.removeValue(forKey: oldest)?.bytes ?? 0
         }
+        cache[key] = Cached(image: image, bytes: cost)
+        order.append(key)
+        bytes += cost
+    }
+
+    private static func quickLook(_ key: Key, complete: @escaping Completion) -> Cancel {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: URL(filePath: key.path),
+            size: CGSize(width: key.size, height: key.size),
+            scale: 2,
+            representationTypes: .thumbnail
+        )
+        // Only immutable pixels leave the Quick Look callback queue.
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { @Sendable result, _ in
+            let pixels = result?.cgImage
+            Task { @MainActor in complete(pixels) }
+        }
+        return { QLThumbnailGenerator.shared.cancel(request) }
     }
 }

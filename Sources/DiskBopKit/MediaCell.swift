@@ -64,10 +64,7 @@ struct MediaCell: View {
             isHovering = inside
             if inside { onFocus() }
         }
-        .task(id: node) { ask() }
-        .onDisappear {
-            thumbnails.cancel(path: inventory.path(of: at), size: size)
-        }
+        .modifier(ThumbnailRequest(source: thumbnails, key: previewKey, image: $image))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
         .contextMenu { menu }
@@ -198,20 +195,9 @@ struct MediaCell: View {
         return parts.joined(separator: ", ")
     }
 
-    private func ask() {
-        image = nil
-        // A map is a list of somebody else's files and a disconnected disk is
-        // not here: there is nothing to make a preview of, and asking would
-        // be a hundred failures a screen.
-        guard !disk.isMap, disk.volume.isMounted else { return }
-        let path = inventory.path(of: at)
-        if let held = thumbnails.image(for: Thumbnails.Key(path: path, size: Int(size))) {
-            image = held
-            return
-        }
-        thumbnails.request(path: path, size: size, isCloudOnly: isCloudOnly) {
-            image = thumbnails.image(for: Thumbnails.Key(path: path, size: Int(size)))
-        }
+    private var previewKey: Thumbnails.Key? {
+        guard !model.underMemoryPressure else { return nil }
+        return .local(at, in: inventory, on: disk, size: Int(size))
     }
 
     /// "1:04", "1:02:11".

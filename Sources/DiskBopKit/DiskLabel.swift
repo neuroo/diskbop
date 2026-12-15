@@ -95,6 +95,7 @@ enum DiskLabel {
                             // A cutting guide, faint enough not to print as a
                             // frame around the card.
                             Rectangle().strokeBorder(Palette.cardEdge, lineWidth: 0.5)
+                                .accessibilityHidden(true)
                         }
                     }
                     if row + 1 >= disks.count { Spacer().frame(width: size.width) }
@@ -172,6 +173,7 @@ enum DiskLabel {
         .padding(12)
         .frame(width: size.width, height: size.height, alignment: .topLeading)
         .background(.white)
+        .accessibilityElement(children: .combine)
     }
 
     @MainActor

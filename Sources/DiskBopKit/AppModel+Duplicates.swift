@@ -61,8 +61,14 @@ extension AppModel {
             diskWork.end(stop, on: disk.identity)
         }
 
+        let update: @Sendable (DuplicateScan.Progress) -> Void = { [disk] progress in
+            Task { @MainActor [weak disk] in
+                guard let disk, disk.duplicateStop === stop else { return }
+                disk.duplicateProgress = progress
+            }
+        }
         let report = await withTaskCancellationHandler {
-            await Task.detached(priority: .utility) { [weak disk] in
+            await Task.detached(priority: .utility) {
                 let candidates = Duplicates.candidates(
                     in: inventory,
                     under: folder,
@@ -73,12 +79,7 @@ extension AppModel {
                 return DuplicateScan.run(
                     candidates,
                     isCancelled: { stop.isCancelled },
-                    onProgress: { [weak disk] progress in
-                        Task { @MainActor in
-                            guard let disk, disk.duplicateStop === stop else { return }
-                            disk.duplicateProgress = progress
-                        }
-                    }
+                    onProgress: update
                 )
             }.value
         } onCancel: { stop.cancel() }

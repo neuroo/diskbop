@@ -12,6 +12,7 @@ import Testing
 
 /// Opt in with DISKBOP_MEMORY=1 and run alone in a release build. All paths
 /// below are synthetic except for one real changing directory in a fixture.
+/// Set DISKBOP_MEMORY_UPDATES for a longer run (24 to 600 changes).
 @Suite("Large live index", .serialized)
 @MainActor
 struct LargeRefreshTests {
@@ -50,7 +51,9 @@ struct LargeRefreshTests {
         let size = AppFootprintTests.columnBytes(of: disk.inventory)
         let tabs: [AppModel.DiskTab] = [.space, .map, .files, .strata, .tools]
         var high: Int64 = 0
-        for step in 0..<24 {
+        let requested = ProcessInfo.processInfo.environment["DISKBOP_MEMORY_UPDATES"].flatMap { Int($0) }
+        let updates = min(600, max(24, requested ?? 24))
+        for step in 0..<updates {
             model.tab = tabs[(step / 3) % tabs.count]
             try fixture.file("dir-0/dir-0-0/arrival-\(step).dat", bytes: 1024)
             model.pendingChanges[disk.identity] = [folder.path(percentEncoded: false)]
@@ -66,7 +69,7 @@ struct LargeRefreshTests {
         }
         let index = try #require(disk.inventory)
         let active = try #require(disk.childIndex?.node(for: folder.path(percentEncoded: false), in: index))
-        #expect(index.descendants[Int(active)] == 25)
+        #expect(index.descendants[Int(active)] == updates + 1)
         let peak = AppFootprintTests.footprint(peak: true)
         let limit = 5 * size + 256 * 1_048_576
         print("  Baseline \(start >> 20) MiB, kernel peak \(peak >> 20) MiB, sampled rise \(high >> 20) MiB")

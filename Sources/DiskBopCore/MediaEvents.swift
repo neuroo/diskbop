@@ -108,48 +108,49 @@ public enum MediaEvents {
         }
     }
 
-    /// Groups one set into events.
-    ///
+    /// Keep the media rows in one place. Only dates and positions need to
+    /// move when ordering a large library by capture time.
     public static func of(
         _ set: MediaSet,
         in inventory: Inventory,
         table: MediaTable = MediaTable()
     ) -> [Event] {
-        let dated = set.items
-            .filter(\.hasTakenDate)
-            .sorted { ($0.entry?.taken ?? 0) < ($1.entry?.taken ?? 0) }
-        let undated = set.items.filter { !$0.hasTakenDate }
+        var dated: [(taken: Int32, position: Int)] = []
+        var undated: [Int] = []
+        for (position, item) in set.items.enumerated() {
+            if let entry = item.entry, entry.hasTaken {
+                dated.append((entry.taken, position))
+            } else {
+                undated.append(position)
+            }
+        }
+        dated.sort { $0.taken < $1.taken }
 
         var events: [Event] = []
-        var run: [MediaSet.Item] = []
-        var loose: [MediaSet.Item] = []
+        var run: [Int] = []
+        var loose: [Int] = []
 
         func closeRun() {
-            defer { run.removeAll(keepingCapacity: true) }
             guard !run.isEmpty else { return }
             if run.count >= minimumItems {
-                events.append(make(run, grouping: .run, in: inventory, table: table))
+                events.append(make(run, from: set, grouping: .run, in: inventory, table: table))
             } else {
                 loose.append(contentsOf: run)
             }
+            run.removeAll(keepingCapacity: true)
         }
 
-        for item in dated {
-            guard let last = run.last else {
-                run = [item]
-                continue
-            }
-            let step = TimeInterval((item.entry?.taken ?? 0) - (last.entry?.taken ?? 0))
-            if step <= gap {
-                run.append(item)
-            } else {
-                closeRun()
-                run = [item]
-            }
+        // Two valid capture dates can be more than Int32.max seconds apart.
+        var previous: TimeInterval?
+        for capture in dated {
+            let time = TimeInterval(capture.taken)
+            if let previous, time - previous > gap { closeRun() }
+            run.append(capture.position)
+            previous = time
         }
         closeRun()
 
-        events.append(contentsOf: leftovers(loose, undated, in: inventory, table: table))
+        events.append(contentsOf: leftovers(loose, undated, from: set, in: inventory, table: table))
 
         // Trips first, newest first; the month leftovers after them; and the
         // ones with no date at all last, because "we don't know when" is not
@@ -173,78 +174,78 @@ public enum MediaEvents {
     /// The two groups that are not trips: shots too few to be one, by month,
     /// and shots with no date at all, by where they are.
     private static func leftovers(
-        _ loose: [MediaSet.Item],
-        _ undated: [MediaSet.Item],
+        _ loose: [Int],
+        _ undated: [Int],
+        from set: MediaSet,
         in inventory: Inventory,
         table: MediaTable
     ) -> [Event] {
         var events: [Event] = []
-        let calendar = Calendar.current
-        let byMonth = Dictionary(grouping: loose) { item in
-            calendar.dateComponents(
-                [.year, .month],
-                from: Date(timeIntervalSinceReferenceDate: TimeInterval(item.entry?.taken ?? 0))
-            )
-        }
-        for (_, items) in byMonth {
-            events.append(make(items, grouping: .month, in: inventory, table: table))
+        let byMonth = Dictionary(grouping: loose) { set.items[$0].monthKey }
+        for positions in byMonth.values {
+            events.append(make(positions, from: set, grouping: .month, in: inventory, table: table))
         }
 
         // Grouped by the folder's node rather than by its path: building a
         // path per file is half a second on a big camera roll, and the path is
         // only needed once per group.
-        let byFolder = Dictionary(grouping: undated) { item -> Int32 in
-            inventory.parent[Int(item.node)]
+        let byFolder = Dictionary(grouping: undated) { position in
+            inventory.parent[Int(set.items[position].node)]
         }
-        for (folder, items) in byFolder {
+        for (folder, positions) in byFolder {
             let name = folder >= 0 ? inventory.name(of: Int(folder)) : inventory.rootPath
-            events.append(make(items, grouping: .folder(name), in: inventory, table: table))
+            events.append(make(positions, from: set, grouping: .folder(name), in: inventory, table: table))
         }
         return events
     }
 
     private static func make(
-        _ items: [MediaSet.Item],
+        _ positions: [Int],
+        from set: MediaSet,
         grouping: Event.Grouping,
         in inventory: Inventory,
         table: MediaTable
     ) -> Event {
-        let stamps = items.map(\.filedUnder).sorted()
-        let from = Date(timeIntervalSinceReferenceDate: TimeInterval(stamps.first ?? 0))
-        let to = Date(timeIntervalSinceReferenceDate: TimeInterval(stamps.last ?? 0))
-
-        // The camera that took most of it, named only when it took most of it.
+        var earliest = Int32.max
+        var latest = Int32.min
+        var videos = 0
+        var allocated: Int64 = 0
         var cameras: [Int32: Int] = [:]
-        for item in items where item.entry?.camera ?? -1 >= 0 {
-            cameras[item.entry?.camera ?? -1, default: 0] += 1
+        var folders: [Int32: Int] = [:]
+        var members: [(allocated: Int64, node: Int32)] = []
+        members.reserveCapacity(positions.count)
+        for position in positions {
+            let item = set.items[position]
+            earliest = min(earliest, item.filedUnder)
+            latest = max(latest, item.filedUnder)
+            if item.isVideo { videos += 1 }
+            allocated += item.allocated
+            if let camera = item.entry?.camera, camera >= 0 { cameras[camera, default: 0] += 1 }
+            let parent = inventory.parent[Int(item.node)]
+            if parent >= 0 { folders[parent, default: 0] += 1 }
+            members.append((item.allocated, item.node))
         }
+        members.sort { $0.allocated > $1.allocated }
+
         let leading = cameras.max { $0.value < $1.value }
         let camera = leading.flatMap { entry -> String? in
-            guard entry.value * 2 > items.count else { return nil }
+            guard entry.value * 2 > positions.count else { return nil }
             return table.string(entry.key)
-        }
-
-        // The folder most of it is in, by node. One path is built at the end,
-        // for the one that won.
-        var folders: [Int32: Int] = [:]
-        for item in items {
-            let parent = inventory.parent[Int(item.node)]
-            guard parent >= 0 else { continue }
-            folders[parent, default: 0] += 1
         }
         let folder = folders.max { $0.value < $1.value }.map { node, _ in
             inventory.path(of: Int(node)).split(separator: "/").suffix(2).joined(separator: "/")
         }
 
+        let first = positions.first.map { set.items[$0].fileID } ?? 0
         return Event(
-            id: "\(stamps.first ?? 0)-\(items.first?.fileID ?? 0)-\(items.count)",
+            id: "\(earliest)-\(first)-\(positions.count)",
             grouping: grouping,
-            from: from,
-            to: to,
-            nodes: items.sorted { $0.allocated > $1.allocated }.map(\.node),
-            photos: items.count { !$0.isVideo },
-            videos: items.count(where: \.isVideo),
-            allocated: items.reduce(0) { $0 + $1.allocated },
+            from: Date(timeIntervalSinceReferenceDate: TimeInterval(earliest)),
+            to: Date(timeIntervalSinceReferenceDate: TimeInterval(latest)),
+            nodes: members.map(\.node),
+            photos: positions.count - videos,
+            videos: videos,
+            allocated: allocated,
             camera: camera,
             folder: folder
         )

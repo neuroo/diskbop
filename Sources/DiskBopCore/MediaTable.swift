@@ -129,8 +129,12 @@ public struct MediaTable: Sendable, Equatable {
     /// A photo that was re-saved has a new date changed, and everything taken
     /// from the old contents has to be asked for again.
     public func isCurrent(_ fileID: UInt64, modified: Int32) -> Bool {
-        guard let entry = entries[fileID] else { return false }
-        return entry.modified == modified
+        currentEntry(fileID, modified: modified) != nil
+    }
+
+    func currentEntry(_ fileID: UInt64, modified: Int32) -> Entry? {
+        guard let entry = entries[fileID], entry.modified == modified else { return nil }
+        return entry
     }
 
     /// File ids whose rows no longer match the index, so only those have to be

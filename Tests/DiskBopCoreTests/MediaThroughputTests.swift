@@ -57,6 +57,10 @@ extension ThroughputTests {
         measure("same shot, other sizes") { _ = MediaGrouping.sameShot(in: set) }
         measure("every lens's count") { _ = set.counts(in: inventory) }
         theWholeScreen(set, inventory: inventory, children: children, table: table)
+        // The lifetime peak includes the synthetic inventory. Run this test in
+        // its own process to compare two versions with the same workload.
+        let peak = Double(FootprintTests.footprint(peak: true)) / 1_048_576
+        print(String(format: "  media benchmark process peak %.1f MiB", peak))
     }
 
     /// What opening the tab costs, and what clicking a chip costs afterwards.

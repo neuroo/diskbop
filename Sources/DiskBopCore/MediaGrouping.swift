@@ -36,41 +36,40 @@ public enum MediaGrouping {
         public var count: Int { members.count }
     }
 
+    private struct Capture {
+        let camera: Int32
+        let taken: Int32
+        let position: Int
+    }
+
     /// Runs of shots taken within three seconds of each other on one camera.
     public static func bursts(in set: MediaSet) -> [Stack] {
-        let dated = set.items
-            .filter { $0.entry?.hasTaken == true && !$0.isVideo }
-            .sorted { left, right in
-                let leftCamera = left.entry?.camera ?? -1
-                let rightCamera = right.entry?.camera ?? -1
-                if leftCamera != rightCamera { return leftCamera < rightCamera }
-                return (left.entry?.taken ?? 0) < (right.entry?.taken ?? 0)
-            }
+        var dated: [Capture] = []
+        for (position, item) in set.items.enumerated() {
+            guard !item.isVideo, let entry = item.entry, entry.hasTaken else { continue }
+            dated.append(Capture(camera: entry.camera, taken: entry.taken, position: position))
+        }
+        dated.sort {
+            if $0.camera != $1.camera { return $0.camera < $1.camera }
+            return $0.taken < $1.taken
+        }
 
         var stacks: [Stack] = []
-        var run: [MediaSet.Item] = []
-
-        func close() {
-            defer { run.removeAll(keepingCapacity: true) }
-            guard run.count >= burstMinimum else { return }
-            stacks.append(stack(.burst, from: run))
-        }
-
-        for item in dated {
-            guard let last = run.last else {
-                run = [item]
-                continue
+        var start = 0
+        while start < dated.count {
+            var end = start + 1
+            while end < dated.count, dated[end].camera == dated[start].camera {
+                // Widen each timestamp before subtracting across decades.
+                let gap = TimeInterval(dated[end].taken) - TimeInterval(dated[end - 1].taken)
+                if gap > burstGap { break }
+                end += 1
             }
-            let sameCamera = (last.entry?.camera ?? -1) == (item.entry?.camera ?? -1)
-            let gap = TimeInterval((item.entry?.taken ?? 0) - (last.entry?.taken ?? 0))
-            if sameCamera, gap <= burstGap, gap >= 0 {
-                run.append(item)
-            } else {
-                close()
-                run = [item]
+            if end - start >= burstMinimum {
+                let positions = dated[start..<end].lazy.map(\.position)
+                stacks.append(stack(.burst, positions: positions, in: set))
             }
+            start = end
         }
-        close()
         return stacks
     }
 
@@ -96,7 +95,8 @@ public enum MediaGrouping {
             var end = start + 1
             while end < keyed.count, keyed[end].key == keyed[start].key { end += 1 }
             if end - start > 1 {
-                stacks.append(stack(.sameShot, from: keyed[start..<end].map { set.items[$0.item] }))
+                let positions = keyed[start..<end].lazy.map(\.item)
+                stacks.append(stack(.sameShot, positions: positions, in: set))
             }
             start = end
         }
@@ -214,13 +214,22 @@ public enum MediaGrouping {
         }
     }
 
-    private static func stack(_ kind: Stack.Kind, from run: [MediaSet.Item]) -> Stack {
-        let leader = run.max { $0.allocated < $1.allocated } ?? run[0]
-        return Stack(
-            kind: kind,
-            leader: leader.node,
-            members: run.map(\.node)
-        )
+    private static func stack(
+        _ kind: Stack.Kind, positions: some Collection<Int>, in set: MediaSet
+    ) -> Stack {
+        var leader: Int32 = 0
+        var largest = Int64.min
+        var members: [Int32] = []
+        members.reserveCapacity(positions.count)
+        for position in positions {
+            let item = set.items[position]
+            if item.allocated > largest || members.isEmpty {
+                largest = item.allocated
+                leader = item.node
+            }
+            members.append(item.node)
+        }
+        return Stack(kind: kind, leader: leader, members: members)
     }
 
     /// Whether a name looks like something macOS, CleanShot or Kap produced.

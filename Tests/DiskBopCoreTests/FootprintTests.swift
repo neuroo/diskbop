@@ -30,7 +30,7 @@ struct FootprintTests {
     /// `phys_footprint` rather than `resident_size`: it is what the system
     /// charges the process and what a jetsam or a crash report reports, and it
     /// does not move when the page cache does.
-    static func footprint() -> Int64 {
+    static func footprint(peak: Bool = false) -> Int64 {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size
@@ -40,7 +40,8 @@ struct FootprintTests {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
-        return result == KERN_SUCCESS ? Int64(info.phys_footprint) : 0
+        guard result == KERN_SUCCESS else { return 0 }
+        return peak ? info.ledger_phys_footprint_peak : Int64(info.phys_footprint)
     }
 
     private func report(_ label: String, _ bytes: Int64, entries: Int = 0) {

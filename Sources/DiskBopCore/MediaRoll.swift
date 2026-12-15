@@ -79,8 +79,10 @@ public struct MediaRoll: Sendable, Equatable {
         months.reserveCapacity(last - first + 1)
         for key in first...last {
             let counted = byMonth[key] ?? Counted()
-            let month = key % 12
-            let components = DateComponents(year: key / 12, month: month == 0 ? 12 : month)
+            // Months run from 1 to 12. December is the final month of this
+            // year even though its key divides evenly by twelve.
+            let zeroBased = key - 1
+            let components = DateComponents(year: zeroBased / 12, month: zeroBased % 12 + 1)
             guard let start = calendar.date(from: components) else { continue }
             months.append(Month(
                 key: key,

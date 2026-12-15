@@ -122,10 +122,17 @@ public struct MediaSet: Sendable {
     public init(items: [Item], generation: UInt64 = 0) {
         self.items = items
         self.generation = generation
-        withRecords = items.count { $0.entry != nil }
-        photoCount = items.count { !$0.isVideo }
-        videoCount = items.count(where: \.isVideo)
-        allocated = items.reduce(0) { $0 + $1.allocated }
+        var records = 0, videos = 0
+        var bytes: Int64 = 0
+        for item in items {
+            if item.entry != nil { records += 1 }
+            if item.isVideo { videos += 1 }
+            bytes += item.allocated
+        }
+        withRecords = records
+        photoCount = items.count - videos
+        videoCount = videos
+        allocated = bytes
     }
 
     /// Everything in one location that is a photo or a video.
@@ -160,9 +167,7 @@ public struct MediaSet: Sendable {
                 let kind = inventory.fileKind(of: at)
                 guard kind == .image || kind == .video else { continue }
                 let id = inventory.fileID[at]
-                let entry = table.isCurrent(id, modified: inventory.modified[at])
-                    ? table[id]
-                    : nil
+                let entry = table.currentEntry(id, modified: inventory.modified[at])
                 let name = inventory.name(of: at)
                 let filedUnder = entry?.hasTaken == true
                     ? (entry?.taken ?? inventory.modified[at])
@@ -183,9 +188,7 @@ public struct MediaSet: Sendable {
                 ))
             }
         }
-        return Self(
-            items: items.sorted { $0.allocated > $1.allocated },
-            generation: inventory.generation
-        )
+        items.sort { $0.allocated > $1.allocated }
+        return Self(items: items, generation: inventory.generation)
     }
 }

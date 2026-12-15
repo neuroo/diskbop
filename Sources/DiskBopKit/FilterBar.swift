@@ -18,7 +18,7 @@ struct FilterBar: View {
     @State private var customDate = Date()
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 7) {
             HStack(spacing: 10) {
                 search
                 Spacer(minLength: 0)
@@ -65,11 +65,14 @@ struct FilterBar: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 5)
         .background {
-            Capsule().fill(Palette.surface).overlay {
-                Capsule().strokeBorder(Palette.cardEdge, lineWidth: 1)
-            }
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Palette.surface)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Palette.cardEdge, lineWidth: 1)
+                }
         }
         .frame(maxWidth: 320)
     }
@@ -264,23 +267,27 @@ private struct FilterMenu<Content: View>: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .padding(.leading, 12)
-        .padding(.trailing, 10)
-        .padding(.vertical, 7)
+        .padding(.leading, 8)
+        .padding(.trailing, 8)
+        .padding(.vertical, 5)
         .background {
-            Capsule()
-                .fill(isActive ? Palette.accentSoft : Palette.surface.opacity(0.6))
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isActive ? Palette.accentSoft : Color.clear)
                 .overlay {
-                    Capsule().strokeBorder(
-                        isActive ? Palette.accentEdge : Palette.cardEdge,
-                        lineWidth: 1
-                    )
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(
+                            isActive ? Palette.accentEdge : Palette.cardEdge,
+                            lineWidth: 1
+                        )
                 }
         }
     }
 
     private var label: Text {
-        Text("\(title)  ")
+        if !isActive && title != "Sort" {
+            return Text(title + "  ⌄").font(.system(size: 12)).foregroundColor(Palette.inkSoft)
+        }
+        return Text("\(title)  ")
             .font(.system(size: 12))
             .foregroundColor(Palette.inkFaint)
             + Text(value)

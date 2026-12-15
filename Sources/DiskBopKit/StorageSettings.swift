@@ -18,8 +18,10 @@ struct StorageSettings: View {
     let model: AppModel
     @State private var entries: [Entry] = []
     @State private var isWorking = false
+    @State private var pending: Entry?
+    @State private var confirmHistory = false
 
-    struct Entry: Identifiable {
+    struct Entry: Identifiable, Sendable {
         let identity: VolumeIdentity
         let name: String
         let index: Int64
@@ -58,7 +60,32 @@ struct StorageSettings: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background { WindowBackground() }
-        .task { reload() }
+        .task { await reload() }
+        .confirmationDialog(
+            "Forget \(pending?.name ?? "this disk")?",
+            isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+            presenting: pending
+        ) { entry in
+            Button("Forget disk", role: .destructive) {
+                model.forgetStoredData(for: entry.identity)
+                pending = nil
+                Task {
+                    await model.refreshVolumes(readCapacity: false)
+                    await reload()
+                }
+            }
+        } message: { _ in
+            Text("This stops watching and clears the saved file list, history, pins and folder access. "
+                + "Files on the disk stay in place.")
+        }
+        .confirmationDialog("Forget all history?", isPresented: $confirmHistory) {
+            Button("Forget history", role: .destructive) {
+                model.forgetAllHistory()
+                Task { await reload() }
+            }
+        } message: {
+            Text("This clears all daily snapshots, pins and recent changes. File lists stay available.")
+        }
     }
 
     private var header: some View {
@@ -90,7 +117,7 @@ struct StorageSettings: View {
                 .font(.system(size: 13))
                 .monospacedDigit()
                 .foregroundStyle(Palette.inkSoft)
-            Button("Forget") { forget(entry) }
+            Button("Forget…") { pending = entry }
                 .buttonStyle(.bopQuiet)
         }
         .padding(14)
@@ -104,41 +131,31 @@ struct StorageSettings: View {
             }
             .buttonStyle(.bopQuiet)
             Spacer()
-            Button("Forget all history") {
-                HistoryStore.forgetEverything()
-                for disk in model.disks { disk.capacityLog = CapacityLog() }
-                reload()
-            }
+            Button("Forget all history…") { confirmHistory = true }
             .buttonStyle(.bopQuiet)
             .disabled(isWorking || entries.allSatisfy { $0.history == 0 })
         }
     }
 
     /// Reads the sizes off the files rather than estimating them.
-    private func reload() {
-        var found: [Entry] = []
-        for disk in model.disks {
-            let index = AppSupport.indexFile(for: disk.identity.rawValue)
-                .map { HistoryStore.size(ofTreeAt: $0) } ?? 0
-            let history = HistoryStore.size(of: disk.identity)
-            guard index + history > 0 else { continue }
-            found.append(Entry(
-                identity: disk.identity,
-                name: disk.volume.name,
-                index: index,
-                history: history
-            ))
-        }
-        entries = found.sorted { $0.total > $1.total }
+    private func reload() async {
+        isWorking = true
+        let disks = model.disks.filter { !$0.isMap && !$0.volume.isEncrypted }
+        let info = disks.map { ($0.identity, $0.volume.name) }
+        entries = await Self.read(info)
+        isWorking = false
     }
 
-    private func forget(_ entry: Entry) {
-        StoredState.forget(entry.identity)
-        if let disk = model.disks.first(where: { $0.identity == entry.identity }) {
-            disk.capacityLog = CapacityLog()
-            disk.weatherTracker = WeatherTracker()
-            disk.indexSavedAt = nil
+    nonisolated private static func read(_ disks: [(VolumeIdentity, String)]) async -> [Entry] {
+        var found: [Entry] = []
+        for (identity, name) in disks {
+            let index = StoredState.files(for: identity).reduce(Int64(0)) {
+                $0 + HistoryStore.size(ofTreeAt: $1)
+            }
+            let history = HistoryStore.size(of: identity)
+            guard index + history > 0 else { continue }
+            found.append(Entry(identity: identity, name: name, index: index, history: history))
         }
-        reload()
+        return found.sorted { $0.total > $1.total }
     }
 }

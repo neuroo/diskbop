@@ -22,9 +22,9 @@ enum ScanService {
         progress: @escaping @Sendable (ScanProgress) -> Void
     ) async -> Result<ScanResult, ScanFailure> {
         await withCheckedContinuation { continuation in
-            run(named: "scan") {
+            run(named: "scan", quality: options.quality) {
                 continuation.resume(
-                    returning: Scan.run(
+                    returning: Scan.forWatching(
                         root: root, options: options, token: token, progress: progress
                     )
                 )
@@ -37,8 +37,8 @@ enum ScanService {
     /// Both travel by value, so the copies the window is drawing from are
     /// never mutated underneath it.
     ///
-    /// The map comes back `nil` when the refresh renumbered the index, and
-    /// whoever needs one then builds it.
+    /// If compaction renumbered the index, finish the rebuild here so
+    /// restoring the selected folder never builds a map on the UI thread.
     static func refresh(
         _ inventory: Inventory,
         children: ChildIndex?,
@@ -48,7 +48,7 @@ enum ScanService {
         previousCheck: Date? = nil
     ) async -> RefreshedIndex {
         await withCheckedContinuation { continuation in
-            run(named: "refresh", quality: options.isPassive ? .background : .utility) {
+            run(named: "refresh", quality: options.quality) {
                 var updated = inventory
                 var map = children
                 let outcome = InventoryRefresh.apply(
@@ -59,6 +59,7 @@ enum ScanService {
                     token: token,
                     previousCheck: previousCheck
                 )
+                if map == nil, !token.isCancelled { map = ChildIndex(updated) }
                 continuation.resume(
                     returning: RefreshedIndex(inventory: updated, children: map, outcome: outcome)
                 )
@@ -100,11 +101,18 @@ enum ScanService {
         }
     }
 
-    static func saveIndex(_ inventory: Inventory, to url: URL) async {
+    static func prepareIndex(_ inventory: Inventory, to url: URL) async -> InventorySnapshot.Pending? {
         await withCheckedContinuation { continuation in
             run(named: "save-index") {
-                try? InventorySnapshot.write(inventory, to: url)
-                continuation.resume()
+                continuation.resume(returning: try? InventorySnapshot.prepare(inventory, for: url))
+            }
+        }
+    }
+
+    static func snapshot(of inventory: Inventory, at time: Date) async -> DirectorySnapshot {
+        await withCheckedContinuation { continuation in
+            run(named: "snapshot") {
+                continuation.resume(returning: DirectorySnapshot(of: inventory, takenAt: time))
             }
         }
     }

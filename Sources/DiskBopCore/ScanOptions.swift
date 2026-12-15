@@ -38,21 +38,37 @@ public struct ScanOptions: Sendable {
     /// with its own capacity, and counting it here would attribute its
     /// contents to the wrong place.
     public var crossMountPoints: Bool
+    /// Retained for grafts. On a scan of /, the Data mount aliases folders
+    /// already available through the normal startup disk hierarchy.
+    var avoidsDataMirror = false
+
+    func scoped(to path: String) -> Self {
+        var options = self
+        if path == "/", !crossMountPoints { options.avoidsDataMirror = true }
+        return options
+    }
     /// A ceiling on entries, so an enormous scope degrades into a stated
     /// partial result rather than into memory pressure.
     public var maximumEntries: Int
-    /// Work nobody asked for — keeping a watched disk current. It runs at
-    /// background priority so it yields to anything the user is doing, on this
-    /// app or any other.
+    /// Passive watch work yields to a user-initiated scan. Keep the app's
+    /// incremental updates at utility QoS so a busy Mac can still finish
+    /// refreshing a visible list. Only the login helper is truly background.
     public var isPassive = false
+    public var isBackgroundAgent = false
+    /// Turn off full path materialization when no consumer needs a change log.
+    public var recordsChanges = true
+    public var quality: QualityOfService {
+        if isBackgroundAgent { return .background }
+        return isPassive ? .utility : .userInitiated
+    }
     /// Whether a scan should find out each entry's inode and how many names
     /// point at it.
     ///
     /// Only the reference engine reads this — the fast engine gets both out of
     /// the syscall it is already making, for nothing. There it is an `lstat`
     /// per entry, which is why it is asked for rather than assumed: the
-    /// published speed comparison against that engine has to stay fair, and
-    /// `ScannerTests.enginesAgree` is the one caller that wants it.
+    /// speed comparison with that engine omits it. The live fallback
+    /// requests identities to account for links and recheck Trash items.
     public var wantsIdentity = false
 
     public init(
@@ -138,7 +154,12 @@ public final class ScanToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
-    public init() {}
+    private let parent: ScanToken?
+
+    public init() { parent = nil }
+
+    /// The entry limit can stop a graft independently of the outer refresh.
+    init(following parent: ScanToken) { self.parent = parent }
 
     public func cancel() {
         lock.lock()
@@ -148,8 +169,9 @@ public final class ScanToken: @unchecked Sendable {
 
     public var isCancelled: Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return cancelled
+        let stopped = cancelled
+        lock.unlock()
+        return stopped || parent?.isCancelled == true
     }
 }
 

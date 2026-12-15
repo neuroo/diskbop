@@ -172,4 +172,24 @@ struct StrataTests {
         #expect(!walked.bands.contains { $0.year == 2022 }, "counted as the package, not as itself")
         #expect(!walked.bands.contains { $0.year == 2001 }, "the removed folder is gone")
     }
+
+    /// Same reasoning as the allowances: a walk stopped at `maximumEntries`
+    /// ends the tree where it got to, so every band is a floor. Nothing was
+    /// refused, so nothing is marked unreadable, and the old test for partial
+    /// coverage would have said the bands were complete.
+    @Test("the bands are a floor when the scan stopped at the limit")
+    func stoppingEarlyMakesTheBandsAFloor() throws {
+        var fixture = try FixtureTree(name: "strata-limit")
+        defer { fixture.remove() }
+        try fixture.grow(directories: 10, filesPerDirectory: 20, bytes: 64)
+
+        let whole = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        #expect(!Strata.of(whole).isPartial)
+
+        let options = ScanOptions(workerCount: 2, maximumEntries: 50)
+        let cut = try DirectoryScanner.scan(root: fixture.root, options: options).get().inventory
+        let strata = Strata.of(cut)
+        #expect(strata.isPartial)
+        #expect(strata.total > 0, "it still says what it did count")
+    }
 }

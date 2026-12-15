@@ -8,7 +8,7 @@ import Foundation
 /// What changed between two pictures of the same disk.
 ///
 /// Two snapshots, or a snapshot and the live index. The join is on the
-/// **triple** of file id, parent's file id and name — never the file id alone.
+/// triple of file id, parent's file id and name — never the file id alone.
 /// macOS reuses ids, so a folder deleted and another created in the same place
 /// can inherit the number, and a blind join reports that as a folder that
 /// grew. On the triple it reports a folder gone and another new, which is what
@@ -57,8 +57,11 @@ public struct InventoryDiff: Sendable {
         changes.filter { $0.kind == .shrank || $0.kind == .disappeared }
     }
 
-    public var bytesAdded: Int64 { grew.reduce(0) { $0 + ($1.delta ?? 0) } }
-    public var bytesRemoved: Int64 { shrank.reduce(0) { $0 + abs($1.delta ?? 0) } }
+    /// Net increases and decreases in the files directly held by each folder.
+    /// A subtree's growth appears in every ancestor, so adding row magnitudes
+    /// would count a single deep download once per level.
+    public let bytesAdded: Int64
+    public let bytesRemoved: Int64
 
     public init(from before: DirectorySnapshot, to after: DirectorySnapshot) {
         self.from = before.takenAt
@@ -77,7 +80,7 @@ public struct InventoryDiff: Sendable {
                     key: key,
                     before: nil,
                     after: folder.allocatedSize,
-                    kind: .appeared
+                    kind: Self.blind(folder) ? .unknown : .appeared
                 ))
                 continue
             }
@@ -86,10 +89,8 @@ public struct InventoryDiff: Sendable {
             // not a delta. Worth reporting when the number moved *or* when the
             // coverage itself changed, because the same number can mean
             // something different once part of a folder stops being readable.
-            let unreadable = Inventory.Flags.incompleteSubtree.rawValue
-                | Inventory.Flags.unreadable.rawValue
-            let wasBlind = (was.flags & unreadable) != 0
-            let isBlind = (folder.flags & unreadable) != 0
+            let wasBlind = Self.blind(was)
+            let isBlind = Self.blind(folder)
             if wasBlind || isBlind {
                 guard wasBlind != isBlind || was.allocatedSize != folder.allocatedSize else {
                     continue
@@ -120,11 +121,40 @@ public struct InventoryDiff: Sendable {
                 key: key,
                 before: folder.allocatedSize,
                 after: nil,
-                kind: .disappeared
+                kind: Self.blind(folder) ? .unknown : .disappeared
             ))
         }
 
+        let totals = Self.movement(changes)
+        bytesAdded = totals.added
+        bytesRemoved = totals.removed
         self.changes = changes.sorted { $0.magnitude > $1.magnitude }
+    }
+
+    private static func blind(_ folder: DirectorySnapshot.Folder) -> Bool {
+        let flags = Inventory.Flags(rawValue: folder.flags)
+        return !flags.isDisjoint(with: [.incompleteSubtree, .unreadable, .stoppedEarly])
+    }
+
+    private static func movement(_ changes: [FolderChange]) -> (added: Int64, removed: Int64) {
+        var direct: [UInt64: Int64] = [:]
+        var unknown: Set<UInt64> = []
+        for change in changes {
+            let key = change.key
+            guard let delta = change.delta else {
+                unknown.insert(key.fileID)
+                if !key.name.isEmpty { unknown.insert(key.parentFileID) }
+                continue
+            }
+            direct[key.fileID, default: 0] += delta
+            if !key.name.isEmpty { direct[key.parentFileID, default: 0] -= delta }
+        }
+        var added: Int64 = 0
+        var removed: Int64 = 0
+        for (folder, delta) in direct where !unknown.contains(folder) {
+            if delta > 0 { added += delta } else { removed -= delta }
+        }
+        return (added, removed)
     }
 
     /// Against the live index.

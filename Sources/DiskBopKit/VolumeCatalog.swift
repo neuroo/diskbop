@@ -29,13 +29,27 @@ struct DiscoveredVolume: Sendable, Identifiable {
     let isReadOnly: Bool
     let isEncrypted: Bool
     let isRoot: Bool
+    var ejectable = false
+    var isDiskImage = false
+
+    /// A mounted installer should have an Eject button, but no offline card,
+    /// saved index or low-space warnings. Writable images can hold user data.
+    var isTemporaryImage: Bool {
+        isDiskImage && isReadOnly && !isRoot && connection != .network
+    }
+
+    var canEject: Bool {
+        guard let url, url.isFileURL, !isRoot, connection == .external, ejectable else { return false }
+        return url.standardizedFileURL.path != "/"
+    }
 
     var id: VolumeIdentity { identity }
     var isMounted: Bool { url != nil }
 
     /// What the card says under the name: "External SSD", "Internal storage".
     var subtitle: String {
-        switch (connection, mediaKind) {
+        if isDiskImage { return isTemporaryImage ? "Read-only disk image" : "Disk image" }
+        return switch (connection, mediaKind) {
         case (.internalDisk, _): "Internal storage"
         case (.network, _): "Network volume"
         case (.external, .solidState): "External SSD"
@@ -58,7 +72,7 @@ enum VolumeCatalog {
         .volumeNameKey, .volumeLocalizedNameKey, .volumeUUIDStringKey, .volumeCreationDateKey,
         .volumeIsInternalKey, .volumeIsBrowsableKey, .volumeIsReadOnlyKey, .volumeIsRootFileSystemKey,
         .volumeIsEjectableKey, .volumeIsRemovableKey, .volumeLocalizedFormatDescriptionKey,
-        .volumeTotalCapacityKey,
+        .volumeTotalCapacityKey, .volumeIsEncryptedKey,
     ]
 
     /// Off the main thread: mounting a stale network volume can block for a
@@ -76,11 +90,26 @@ enum VolumeCatalog {
               let total = values.volumeTotalCapacity, total > 0 else {
             return nil
         }
+        return describe(url, values: values)
+    }
+
+    /// Re-read the mount itself at the moment of ejection. A previously
+    /// selected folder can outlive its volume or point at a new disk.
+    static func ejectionTarget(at url: URL) -> DiscoveredVolume? {
+        let fresh = URL(filePath: url.path, directoryHint: .isDirectory)
+        guard let values = try? fresh.resourceValues(forKeys: keys.union([.volumeURLKey, .volumeIsLocalKey])),
+              let root = values.volume, values.volumeIsLocal == true,
+              root.standardizedFileURL.path == fresh.standardizedFileURL.path else { return nil }
+        return describe(fresh, values: values)
+    }
+
+    private static func describe(_ url: URL, values: URLResourceValues) -> DiscoveredVolume {
         let name = values.volumeLocalizedName ?? values.volumeName ?? url.lastPathComponent
         let identity = values.volumeUUIDString.map(VolumeIdentity.init(uuid:))
             ?? VolumeIdentity(name: name, created: values.volumeCreationDate)
 
-        let mediaKind = MediaProbe.kind(ofVolumeAt: url)
+        let device = MediaProbe.device(at: url)
+        let mediaKind = device.kind
         let connection: DiscoveredVolume.Connection
         if mediaKind == .network {
             connection = .network
@@ -96,8 +125,10 @@ enum VolumeCatalog {
             mediaKind: mediaKind,
             format: values.volumeLocalizedFormatDescription ?? "Unknown format",
             isReadOnly: values.volumeIsReadOnly ?? false,
-            isEncrypted: false,
-            isRoot: values.volumeIsRootFileSystem ?? false
+            isEncrypted: values.volumeIsEncrypted == true,
+            isRoot: values.volumeIsRootFileSystem ?? false,
+            ejectable: values.volumeIsEjectable == true || values.volumeIsRemovable == true,
+            isDiskImage: device.isDiskImage
         )
     }
 
@@ -160,7 +191,7 @@ enum VolumeCatalog {
 
         // An unmounted volume that is not encrypted is usually one someone
         // ejected on purpose, so only the locked ones are worth a card.
-        guard encrypted else { return nil }
+        guard encrypted, !MediaProbe.isDiskImage(description) else { return nil }
 
         let bsdName = description[kDADiskDescriptionMediaBSDNameKey as String] as? String
         return DiscoveredVolume(

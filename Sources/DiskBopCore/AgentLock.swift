@@ -10,7 +10,7 @@ import Foundation
 ///
 /// The agent takes an exclusive `flock` on this file when it starts and holds
 /// it for as long as it lives; anything else that tries to take it is refused
-/// while it does. That makes liveness **exact and free**: the kernel drops the
+/// while it does. That makes liveness exact and free: the kernel drops the
 /// lock when the process ends however it ends — cleanly, killed, or crashed —
 /// so there is no window in which a dead agent still looks alive, and nothing
 /// has to write anything on a clock to keep saying so.

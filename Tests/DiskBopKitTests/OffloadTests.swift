@@ -258,7 +258,7 @@ struct OffloadTests {
 }
 
 @MainActor
-@Suite("After a copy is interrupted")
+@Suite("After a copy is interrupted", .serialized)
 struct OffloadJournalTests {
 
     private func folder() throws -> URL {
@@ -268,52 +268,56 @@ struct OffloadJournalTests {
         return url
     }
 
-    /// A destination unplugged mid-copy leaves a half-written file behind.
-    /// Nobody should ever find a stray half of their own holiday, so the
-    /// journal says which folder to sweep the next time that disk turns up.
-    @Test("The part file of a copy that never finished is swept")
+    private func journal(for destination: URL) throws -> OffloadJournal {
+        ModelFixtures.useScratchHome()
+        let values = try destination.resourceValues(forKeys: [.volumeUUIDStringKey])
+        return OffloadJournal(disk: VolumeIdentity(uuid: try #require(values.volumeUUIDString)))
+    }
+
+    private func track(_ temporary: URL, in journal: OffloadJournal) throws {
+        var info = stat()
+        try #require(lstat(temporary.path, &info) == 0)
+        journal.track(temporary, identity: info.st_ino)
+    }
+
+    @Test("An interrupted copy owns one exact scratch file")
     func sweepsPartFiles() throws {
         let destination = try folder()
         defer { try? FileManager.default.removeItem(at: destination) }
-
+        let journal = try journal(for: destination)
+        defer { journal.finish() }
         let movies = destination.appending(path: "Movies")
         try FileManager.default.createDirectory(at: movies, withIntermediateDirectories: true)
-        let part = movies.appending(path: ".diskbop-clip.mov.part")
+        let part = OffloadJournal.temporary(in: movies)
         try Data(count: 1_024).write(to: part)
+        try track(part, in: journal)
+        let other = OffloadJournal.temporary(in: movies)
+        let old = movies.appending(path: ".diskbop-clip.mov.part")
         let finished = movies.appending(path: "clip.mov")
-        try Data(count: 2_048).write(to: finished)
+        for file in [other, old, finished] { try Data(count: 2_048).write(to: file) }
 
-        let journal = OffloadJournal(
-            destination: destination,
-            disk: VolumeIdentity(uuid: "journal-test")
-        )
-        journal.begin()
-        journal.finish()
-
-        // The half-written one is gone and the finished one is untouched.
-        #expect(!FileManager.default.fileExists(atPath: part.path(percentEncoded: false)))
-        #expect(FileManager.default.fileExists(atPath: finished.path(percentEncoded: false)))
+        OffloadJournal.sweepIfNeeded(for: journal.disk)
+        #expect(!FileManager.default.fileExists(atPath: part.path))
+        for file in [other, old, finished] { #expect(try Data(contentsOf: file).count == 2_048) }
+        let note = try #require(AppSupport.operationFile(for: journal.disk.rawValue))
+        #expect(!FileManager.default.fileExists(atPath: note.path))
     }
 
-    @Test("A disk coming back sweeps what its last copy left")
+    @Test("Reconnect keeps a replacement file at the temporary path")
     func sweepsOnReconnect() throws {
         let destination = try folder()
         defer { try? FileManager.default.removeItem(at: destination) }
-        let part = destination.appending(path: ".diskbop-reel.mov.part")
+        let journal = try journal(for: destination)
+        defer { journal.finish() }
+        let part = OffloadJournal.temporary(in: destination)
         try Data(count: 512).write(to: part)
-
-        let identity = VolumeIdentity(uuid: "journal-reconnect")
-        OffloadJournal(destination: destination, disk: identity).begin()
-
-        // What happens when that disk is plugged in again.
-        OffloadJournal.sweepIfNeeded(for: identity)
-
-        #expect(!FileManager.default.fileExists(atPath: part.path(percentEncoded: false)))
-
-        // And the note goes with it, or this folder is walked again on every
-        // mount for the rest of the disk's life.
-        let note = try #require(AppSupport.operationFile(for: identity.rawValue))
-        #expect(!FileManager.default.fileExists(atPath: note.path(percentEncoded: false)))
+        try track(part, in: journal)
+        let record = try #require(AppSupport.operationFile(for: journal.disk.rawValue))
+        #expect(FileManager.default.fileExists(atPath: record.path))
+        try Data(count: 101).write(to: part, options: .atomic)
+        OffloadJournal.sweepIfNeeded(for: journal.disk)
+        #expect(try Data(contentsOf: part).count == 101)
+        #expect(!FileManager.default.fileExists(atPath: record.path))
     }
 
     /// The common case, and the one that has to cost nothing: a disk connects,
@@ -392,7 +396,7 @@ struct OffloadJournalTests {
 struct OffloadStopTests {
 
     /// The test above proves `Offload.move` honours cancellation, which it
-    /// always did. **The bug was the wiring**: the app handed it
+    /// always did. The bug was the wiring: the app handed it
     /// `isCancelled: { false }`, so nothing it knew how to do ever happened.
     /// This is the join — the button reaches the thing the copy is reading.
     @Test("Stop reaches the copy, not just the loop around it")

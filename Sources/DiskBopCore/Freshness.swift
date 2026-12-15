@@ -42,7 +42,7 @@ public enum Freshness: Sendable, Equatable {
 
 /// Bytes in the units the filesystem actually works in.
 ///
-/// **KiB, MiB, GiB** — powers of 1024, spelled so. Finder and the disk's box
+/// KiB, MiB, GiB — powers of 1024, spelled so. Finder and the disk's box
 /// both use powers of 1000, which is why a "2 TB" drive formats to 1.82 TiB,
 /// and DiskBop deliberately does not follow them: every number in this app
 /// comes from a block count, and reporting block counts in decimal units means

@@ -63,6 +63,42 @@ struct SpotlightMatchingTests {
         }
     }
 
+    @Test("An indexed media pass skips packages, non-media, cloud files and current rows")
+    func indexedPass() throws {
+        var fixture = try FixtureTree(name: "indexed-media")
+        defer { fixture.remove() }
+        try fixture.file("Photos/one.jpg", bytes: 42)
+        try fixture.file("Photos/two.jpg", bytes: 42)
+        try fixture.file("Photos/download.png", bytes: 22)
+        try fixture.file("Notes.txt", bytes: 42)
+        try fixture.file("App.app/icon.png", bytes: 10)
+        var index = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        let paths = ChildIndex(index)
+        let at = try #require(paths.node(for: index.rootPath + "/Photos/download.png", in: index))
+        index.flags[Int(at)] |= Inventory.Flags.dataless.rawValue
+        let token = ScanToken()
+        var reads = 0
+        let progress: @Sendable (Int) -> Void = { _ in }
+        let blank = MediaTable()
+        let result = IndexedMedia.collect(in: index, table: blank, token: token, progress: progress) {
+            reads += 1
+            return record($0)
+        }
+        let table = try #require(result)
+        #expect(table.count == 2 && reads == 2)
+        let second = IndexedMedia.collect(in: index, table: table, token: token, progress: progress) {
+            reads += 1
+            return record($0)
+        }
+        #expect(second == nil && reads == 2)
+        let stopped = IndexedMedia.collect(in: index, table: blank, token: token, progress: progress) {
+            reads += 1
+            token.cancel()
+            return record($0)
+        }
+        #expect(stopped == nil && reads == 3)
+    }
+
     @Test("What Spotlight says about a path lands on that path's file, and no other")
     func matchesByPath() throws {
         let tree = try Tree()

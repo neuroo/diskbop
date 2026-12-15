@@ -7,6 +7,7 @@
 //
 
 import Testing
+import DiskBopFixtures
 @testable import DiskBopCore
 @testable import DiskBopKit
 
@@ -19,7 +20,7 @@ struct ReelTests {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
-        let set = model.mediaSet(for: disk)
+        let set = ModelFixtures.mediaSet(on: disk, in: model)
         let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
         let event = try #require(events.first { $0.grouping == .run })
 
@@ -40,7 +41,7 @@ struct ReelTests {
             other.twins = nil
             other.inventory = nil
         }
-        let set = model.mediaSet(for: disk)
+        let set = ModelFixtures.mediaSet(on: disk, in: model)
         let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
         let event = try #require(events.first)
         #expect(model.elsewhereSentence(for: event, on: disk) == nil)
@@ -66,7 +67,7 @@ struct ReelTests {
             lastSeen: other.lastSeen
         )
 
-        let set = model.mediaSet(for: disk)
+        let set = ModelFixtures.mediaSet(on: disk, in: model)
         let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
         let event = try #require(events.first { $0.grouping == .run })
         let sentence = model.elsewhereSentence(for: event, on: disk)
@@ -78,7 +79,7 @@ struct ReelTests {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
-        let set = model.mediaSet(for: disk)
+        let set = ModelFixtures.mediaSet(on: disk, in: model)
         let first = try #require(set.items.first?.node)
         let second = try #require(set.items.dropFirst().first?.node)
 
@@ -98,7 +99,7 @@ struct ReelTests {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
-        let set = model.mediaSet(for: disk)
+        let set = ModelFixtures.mediaSet(on: disk, in: model)
         let node = try #require(set.items.first?.node)
         let id = inventory.fileID[Int(node)]
 
@@ -108,7 +109,7 @@ struct ReelTests {
         // The lens that uses it excludes it, and nothing else changed.
         var query = MediaQuery()
         query.lens = .notLookedAt
-        let after = model.mediaSet(for: disk).run(query, in: inventory)
+        let after = ModelFixtures.mediaSet(on: disk, in: model).run(query, in: inventory)
         #expect(!after.items.contains { $0.node == node })
         #expect(inventory.allocatedSize[Int(node)] > 0)
 
@@ -133,7 +134,7 @@ struct SiftTests {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
-        let set = model.mediaSet(for: disk)
+        let set = ModelFixtures.mediaSet(on: disk, in: model)
         var query = MediaQuery()
         query.lens = .bursts
         let results = set.run(query, in: inventory)
@@ -198,12 +199,13 @@ struct DuplicateAppTests {
     }
 
     @Test("A map is never read, whatever it lists")
-    func notForAMap() throws {
+    func notForAMap() async throws {
         let model = SampleDisks.model()
         model.adopt(SampleDisks.map())
         let disk = try #require(model.selectedDisk)
         #expect(!model.canFindDuplicates(on: disk))
-        #expect(model.duplicateWork(for: disk).files >= 0)
+        let work = await model.duplicateWork(for: disk)
+        #expect(work.files >= 0)
     }
 
     @Test("Nor is a disk that is not plugged in")
@@ -285,5 +287,38 @@ struct DuplicateAppTests {
         #expect(outcome.reads.isEmpty)
         #expect(outcome.failed == 0)
         #expect(outcome.skippedCloudOnly == 0)
+    }
+
+    /// The Reel rebuilds its set, its roll, every lens's count and its events
+    /// together — about a tenth of a second at a hundred thousand photos, on
+    /// the thread that draws. It was keyed on `filesUpdatedAt`, so a build log
+    /// being written in a folder nobody is looking at rebuilt the whole screen.
+    @MainActor
+    @Test("a file that is not a photo does not rebuild the Reel")
+    func onlyMediaChangesRebuildTheReel() async throws {
+        var fixture = try FixtureTree(name: "reel-rebuild")
+        defer { fixture.remove() }
+        try fixture.file("holiday.jpg", bytes: 40_000)
+        try fixture.file("build.log", bytes: 4_000)
+
+        let model = AppModel(settings: .temporary())
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit reel rebuild")
+        ModelFixtures.showing(disk, in: model)
+        await model.scan(disk)
+        #expect(disk.mediaUpdatedAt == nil)
+
+        // Something changed that the Reel has no interest in.
+        await model.refreshMedia(
+            for: disk,
+            changed: [fixture.root.appending(path: "build.log").path(percentEncoded: false)]
+        )
+        #expect(disk.mediaUpdatedAt == nil, "a log file rebuilt the whole screen")
+
+        // And something it does.
+        await model.refreshMedia(
+            for: disk,
+            changed: [fixture.root.appending(path: "holiday.jpg").path(percentEncoded: false)]
+        )
+        #expect(disk.mediaUpdatedAt != nil)
     }
 }

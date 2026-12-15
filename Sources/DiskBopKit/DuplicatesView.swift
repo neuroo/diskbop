@@ -21,6 +21,7 @@ struct DuplicatesView: View {
     /// What a pass would read, worked out when the location changes rather
     /// than while the screen is being drawn.
     @State private var work = DuplicateWork()
+    @State private var estimated: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -28,13 +29,21 @@ struct DuplicatesView: View {
             Divider().overlay(Palette.cardEdge)
             content
         }
-        .task(id: workKey) { work = model.duplicateWork(for: disk) }
+        .task(id: workKey) {
+            let key = workKey
+            guard model.canFindDuplicates(on: disk) else { return }
+            let estimate = await model.duplicateWork(for: disk)
+            guard !Task.isCancelled, key == workKey else { return }
+            work = estimate
+            estimated = key
+        }
     }
 
     /// A different disk, a different folder, or a disk that has been read
     /// again: all of them change what there is to compare.
     private var workKey: String {
-        "\(disk.identity.rawValue)-\(model.query.scope)-\(disk.inventory?.count ?? 0)"
+        "\(disk.identity.rawValue)-\(model.query.scope)-\(inventory.revision)"
+            + "-\(model.settings.showsHiddenFiles)"
     }
 
     // MARK: - Header
@@ -47,14 +56,14 @@ struct DuplicatesView: View {
                     .foregroundStyle(Palette.ink)
                 Spacer(minLength: 12)
                 if disk.duplicateProgress != nil {
-                    Button("Stop") { model.stopFindingDuplicates() }
+                    Button("Stop") { model.stopFindingDuplicates(on: disk) }
                         .buttonStyle(.bopQuiet)
                 } else {
                     Button(disk.duplicates == nil ? "Find duplicates" : "Look again") {
                         Task { await model.findDuplicates(on: disk) }
                     }
                     .buttonStyle(disk.duplicates == nil ? .bopFilled : .bopQuiet)
-                    .disabled(!model.canFindDuplicates(on: disk) || work.files == 0)
+                    .disabled(!model.canFindDuplicates(on: disk) || estimated != workKey || work.files == 0)
                 }
             }
             Text(explanation)
@@ -62,7 +71,7 @@ struct DuplicatesView: View {
                 .foregroundStyle(Palette.inkSoft)
                 .fixedSize(horizontal: false, vertical: true)
             if model.duplicatesAreStale(on: disk) {
-                Text("These files have changed since this was worked out. Look again.")
+                Text("Look again before choosing copies to review.")
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.warning)
             }
@@ -73,12 +82,15 @@ struct DuplicatesView: View {
 
     private var headline: String {
         if let progress = disk.duplicateProgress { return progress.sentence }
+        if !model.canFindDuplicates(on: disk) { return "Duplicates" }
+        if estimated != workKey { return "Checking file sizes…" }
+        if model.duplicatesAreStale(on: disk) { return "Previous comparison" }
         guard let report = disk.duplicates else {
             return work.files == 0
                 ? "Nothing here could be a duplicate"
                 : "\(work.files.formatted()) files are the same size as another"
         }
-        guard !report.isEmpty else { return "No two files here are the same file" }
+        guard !report.isEmpty else { return "No duplicates found in the files checked" }
         // "Twice" is wrong the moment a group has three copies in it, and
         // groups of three are the ordinary case for an installer somebody
         // downloaded more than once.
@@ -92,6 +104,9 @@ struct DuplicatesView: View {
             return "Read \(ByteText.short(progress.bytesRead)) so far. "
                 + "Nothing is being changed, and nothing is chosen for review."
         }
+        if !model.canFindDuplicates(on: disk) { return "Choose a connected folder to compare its files." }
+        if estimated != workKey { return "Checking the index without opening files." }
+        if model.duplicatesAreStale(on: disk) { return "The current folder or file list has changed." }
         guard let report = disk.duplicates else {
             guard work.files > 0 else {
                 return "Two files of different sizes cannot be the same file, and every size "
@@ -131,6 +146,8 @@ struct DuplicatesView: View {
                         + "files apart would mean reading files that are not on this Mac."
                     : "Plug it in to compare what is on it."
             )
+        } else if model.duplicatesAreStale(on: disk) {
+            message("Results out of date", detail: "Compare this folder again to see current copies.")
         } else if let report = disk.duplicates, !report.isEmpty {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
@@ -141,6 +158,7 @@ struct DuplicatesView: View {
                             inventory: inventory,
                             group: group
                         )
+                        .disabled(!disk.allowsFileChanges || disk.duplicateProgress != nil)
                     }
                 }
                 .padding(.horizontal, 24)
@@ -162,7 +180,7 @@ struct DuplicatesView: View {
 
     private func message(_ title: String, detail: String) -> some View {
         VStack(spacing: 10) {
-            Mascot(size: 72)
+            Image(systemName: "doc.on.doc").font(.largeTitle).foregroundStyle(Palette.inkSoft)
             Text(title)
                 .font(.display(16, .semibold))
                 .foregroundStyle(Palette.ink)
@@ -180,7 +198,7 @@ struct DuplicatesView: View {
 /// One set of identical files.
 ///
 /// Which copy to keep is the whole decision and DiskBop does not make it:
-/// every row has a **Keep this one** button that chooses the *others* for
+/// every row has a Keep this one button that chooses the *others* for
 /// review, and nothing is ticked until somebody does that.
 private struct DuplicateGroupCard: View {
 
@@ -209,7 +227,7 @@ private struct DuplicateGroupCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(group.nodes, id: \.self) { node in
-                row(node)
+                if node > 0, node < inventory.count { row(node) }
             }
         }
         .padding(14)
@@ -218,7 +236,7 @@ private struct DuplicateGroupCard: View {
 
     private var saving: String {
         group.recoverable > 0
-            ? "Keeping one frees \(ByteText.short(group.recoverable))"
+            ? "\(ByteText.short(group.recoverable)) in extra copies"
             : "Frees nothing"
     }
 
@@ -226,12 +244,15 @@ private struct DuplicateGroupCard: View {
         let at = Int(node)
         let isChosen = model.review.contains(node: node, in: inventory)
         return HStack(spacing: 10) {
-            Toggle("", isOn: Binding(
+            Toggle("Add to the review list", isOn: Binding(
                 get: { isChosen },
-                set: { _ in model.review.toggle(node: node, in: inventory) }
+                set: { _ in
+                    guard disk.inventory?.revision == inventory.revision, disk.allowsFileChanges,
+                          !model.duplicatesAreStale(on: disk), model.selectedDisk === disk else { return }
+                    model.review.toggle(node: node, in: inventory)
+                }
             ))
-            .toggleStyle(.checkbox)
-            .labelsHidden()
+            .toggleStyle(.tickBox)
             .help("Add to the review list. Nothing is moved until you say so.")
 
             VStack(alignment: .leading, spacing: 2) {
@@ -261,6 +282,7 @@ private struct DuplicateGroupCard: View {
                 .foregroundStyle(Palette.inkFaint)
 
             Button("Keep this one") {
+                guard disk.inventory?.revision == inventory.revision else { return }
                 model.chooseOthers(in: group, keeping: node, on: disk)
             }
             .buttonStyle(.bopQuiet)
@@ -275,5 +297,7 @@ private struct DuplicateGroupCard: View {
             .help("Show in Finder")
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .contextMenu { ItemCommands(actions: ItemActions(model, disk, inventory, node)) }
     }
 }

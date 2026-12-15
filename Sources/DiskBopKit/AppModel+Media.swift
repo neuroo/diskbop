@@ -13,18 +13,21 @@ import DiskBopCore
 @MainActor
 extension AppModel {
 
-    /// Builds the set for the location being browsed, from the index and
-    /// whatever the media table holds.
-    func mediaSet(for disk: Disk) -> MediaSet {
-        guard let inventory = disk.inventory else { return MediaSet(items: []) }
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        disk.childIndex = children
-        return MediaSet.of(
-            inventory,
-            under: query.scope,
-            children: children,
-            table: disk.mediaTable
-        )
+    func cancelMedia(for disk: Disk) {
+        disk.mediaGatherer?.cancel()
+        disk.mediaGatherer = nil
+        disk.isGatheringMedia = false
+        disk.mediaGathered = 0
+        disk.mediaToGather = 0
+        disk.mediaSave?.cancel()
+        disk.mediaSave = nil
+        disk.mediaRefresh?.cancel()
+        disk.mediaRefresh = nil
+        if let stop = disk.readToken {
+            stop.cancel()
+            if readStop === stop { readStop = nil; isReadingDates = false }
+            disk.readToken = nil
+        }
     }
 
     /// Asks Spotlight about this disk's scope, once, and files the answers.
@@ -33,62 +36,137 @@ extension AppModel {
     /// fallen behind the index. There is no standing query: a live one is a
     /// subscription the app would hold all day for an answer nobody asked for.
     func gatherMedia(for disk: Disk) async {
-        guard !disk.isGatheringMedia, let inventory = disk.inventory else { return }
-        guard let scope = disk.accessURL else { return }
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        disk.childIndex = children
-
-        // Nothing to ask about, or nothing has changed since the last ask.
-        let stale = disk.mediaTable.stale(against: inventory)
-        guard !stale.isEmpty else { return }
-
-        disk.isGatheringMedia = true
-        disk.mediaGathered = 0
-        disk.mediaToGather = stale.count
-        defer {
-            disk.isGatheringMedia = false
-            disk.mediaGathered = 0
-        }
-
+        guard !underMemoryPressure, !disk.isEjecting, !disk.isGatheringMedia,
+              !disk.isMap, disk.volume.isMounted, let inventory = disk.inventory,
+              let root = disk.accessURL, disk.includes(inventory) else { return }
+        let scope = disk.scopeID
         let gatherer = SpotlightGatherer()
         disk.mediaGatherer = gatherer
-        let records = await gatherer.gather(scope: scope) { [weak disk] count in
-            disk?.mediaGathered = count
+        disk.isGatheringMedia = true
+        disk.mediaGathered = 0
+        defer {
+            if disk.mediaGatherer === gatherer {
+                disk.mediaGatherer = nil
+                disk.isGatheringMedia = false
+                disk.mediaGathered = 0
+                disk.mediaToGather = 0
+            }
         }
-        disk.mediaGatherer = nil
-        guard disk.inventory != nil else { return }
+        let stale = await Self.missingMedia(inventory, in: disk.mediaTable)
+        guard !Task.isCancelled, stale > 0, disk.mediaGatherer === gatherer,
+              disk.inventory?.generation == inventory.generation else { return }
+        disk.mediaToGather = stale
+        if disk.hasDiskAccess || inventory.count >= 500_000 {
+            await gatherIndexedMedia(for: disk, in: inventory, using: gatherer)
+            return
+        }
+        let records = await withTaskCancellationHandler {
+            await gatherer.gather(scope: root) { [weak disk, weak gatherer] count in
+                guard disk?.mediaGatherer === gatherer else { return }
+                disk?.mediaGathered = count
+            }
+        } onCancel: { Task { @MainActor in gatherer.cancel() } }
+        guard !Task.isCancelled, disk.mediaGatherer === gatherer, !records.isEmpty,
+              disk.scopeID == scope, disk.inventory?.generation == inventory.generation else { return }
 
-        var table = disk.mediaTable
-        table.absorb(records, matching: inventory, children: children)
+        let version = disk.mediaRevision
+        let table = await Self.absorbing(
+            records, into: disk.mediaTable, in: inventory, children: disk.childIndex
+        )
+        guard !Task.isCancelled, disk.mediaGatherer === gatherer, disk.mediaRevision == version,
+              disk.scopeID == scope, disk.inventory?.generation == inventory.generation else { return }
         disk.mediaTable = table
+        // Changes to the table trigger the view. Do not start a fresh query
+        // for every partially indexed folder when Spotlight returns a subset.
         saveMediaTable(for: disk)
     }
 
-    /// After a refresh, the handful of media files that changed are looked up
-    /// one at a time. Nothing runs when nothing changes.
-    func refreshMedia(for disk: Disk, changed paths: [String]) async {
-        guard !paths.isEmpty, let inventory = disk.inventory else { return }
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        let wanted = paths.filter { path in
-            guard let node = children.node(for: path, in: inventory) else { return false }
-            let kind = inventory.fileKind(of: Int(node))
-            return kind == .image || kind == .video
+    nonisolated private static func missingMedia(_ index: Inventory, in table: MediaTable) async -> Int {
+        var count = 0
+        table.visitStale(in: index) { _ in count += 1 }
+        return count
+    }
+
+    nonisolated private static func absorbing(
+        _ records: [SpotlightGatherer.Record],
+        into table: MediaTable,
+        in index: Inventory,
+        children: ChildIndex?
+    ) async -> MediaTable {
+        var result = table
+        result.absorb(records, matching: index, children: children ?? ChildIndex(index))
+        return result
+    }
+
+    /// Coalesce media updates. Ordinary source, build and log activity never
+    /// starts Spotlight or rebuilds an open media grid.
+    func refreshMedia(for disk: Disk, changes: [FileChange]) async {
+        guard !changes.isEmpty else { return }
+        let scope = disk.scopeID
+        let paths = await Self.mediaPaths(changes)
+        guard scope == disk.scopeID, !paths.isEmpty else { return }
+        await updateMedia(for: disk, candidates: paths)
+    }
+
+    nonisolated private static func mediaPaths(_ changes: [FileChange]) async -> [String] {
+        var paths: [String] = []
+        for change in changes {
+            if isMedia(change.path) { paths.append(change.path) }
+            if let destination = change.movedTo, isMedia(destination) { paths.append(destination) }
         }
-        guard !wanted.isEmpty else { return }
+        return paths
+    }
 
-        let records = await Task.detached(priority: .utility) {
-            wanted.compactMap { SpotlightGatherer.record(forPath: $0) }
+    nonisolated private static func isMedia(_ path: String) -> Bool {
+        let name = String(path.split(separator: "/").last ?? "")
+        let kind = FileKindTable.kind(forName: name)
+        return kind == .image || kind == .video
+    }
+
+    func refreshMedia(for disk: Disk, changed paths: [String]) async {
+        await updateMedia(for: disk, candidates: paths.filter(Self.isMedia))
+    }
+
+    private func updateMedia(for disk: Disk, candidates: [String]) async {
+        guard !disk.isEjecting, !candidates.isEmpty,
+              !disk.isMap, disk.volume.isMounted, let inventory = disk.inventory,
+              disk.includes(inventory) else { return }
+        disk.mediaUpdatedAt = Date()
+        // Index-only users need no separate photo queries.
+        guard !disk.mediaTable.isEmpty, !disk.isGatheringMedia else { return }
+        let scope = disk.scopeID
+        let children = disk.childIndex
+        let token = ScanToken()
+        disk.mediaRefresh?.cancel()
+        disk.mediaRefresh = token
+        defer { if disk.mediaRefresh === token { disk.mediaRefresh = nil } }
+        let records = await Task.detached(priority: .utility) { () -> [SpotlightGatherer.Record] in
+            let children = children ?? ChildIndex(inventory)
+            let nodes = children.resolve(paths: candidates, in: inventory)
+            var found: [SpotlightGatherer.Record] = []
+            for path in candidates {
+                guard !token.isCancelled else { return [] }
+                guard let node = nodes[path], node > 0, inventory.flags(of: Int(node)).isDisjoint(with: [
+                    .directory, .dataless, .insidePackage, .removed, .symbolicLink,
+                ]) else { continue }
+                if let record = SpotlightGatherer.record(forPath: path) { found.append(record) }
+            }
+            return found
         }.value
-
-        var table = disk.mediaTable
-        table.absorb(records, matching: inventory, children: children)
+        guard !token.isCancelled, disk.scopeID == scope, !records.isEmpty,
+              disk.inventory?.generation == inventory.generation else { return }
+        let version = disk.mediaRevision
+        let table = await Self.absorbing(records, into: disk.mediaTable, in: inventory, children: children)
+        guard !token.isCancelled, disk.scopeID == scope, disk.mediaRevision == version,
+              disk.inventory?.generation == inventory.generation else { return }
         disk.mediaTable = table
         saveMediaTable(for: disk)
     }
 
     /// The owner's own mark that they have looked at something.
     func markLookedAt(_ node: Int32, on disk: Disk, at moment: Date? = Date()) {
-        guard let inventory = disk.inventory else { return }
+        guard !disk.isMap, let inventory = disk.inventory, node > 0, node < inventory.count,
+              !inventory.flags(of: Int(node)).contains(.removed) else { return }
         let at = Int(node)
         var table = disk.mediaTable
         table.markLookedAt(
@@ -102,29 +180,52 @@ extension AppModel {
 
     // MARK: - On disk
 
-    func loadMediaTable(for disk: Disk) {
-        guard !disk.volume.isEncrypted else { return }
-        guard let url = AppSupport.mediaFile(for: disk.identity.rawValue),
-              let data = try? Data(contentsOf: url),
-              let table = MediaTable(decoding: data) else { return }
+    func loadMediaTable(for disk: Disk) async {
+        guard !disk.volume.isEncrypted, !disk.isMap, !disk.volume.isTemporaryImage,
+              disk.mediaTable.isEmpty else { return }
+        let scope = disk.scopeID
+        let revision = disk.mediaRevision
+        guard let table = await Self.savedMedia(for: disk.identity), disk.scopeID == scope,
+              disk.mediaRevision == revision, !disk.volume.isEncrypted else { return }
         disk.mediaTable = table
+    }
+
+    nonisolated private static func savedMedia(for identity: VolumeIdentity) async -> MediaTable? {
+        guard let url = AppSupport.mediaFile(for: identity.rawValue),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return MediaTable(decoding: data)
     }
 
     /// Never for an encrypted disk: a media table is a list of what is in
     /// somebody's photos, and leaving one behind after the disk locks would
     /// defeat the point of locking it (rule 6).
     func saveMediaTable(for disk: Disk) {
-        guard !disk.volume.isEncrypted, !disk.isMap else { return }
+        guard !disk.volume.isEncrypted, !disk.isMap, !disk.volume.isTemporaryImage else { return }
         guard let url = AppSupport.mediaFile(for: disk.identity.rawValue) else { return }
-        let data = disk.mediaTable.encoded()
-        Task.detached(priority: .background) { try? data.write(to: url, options: .atomic) }
+        disk.mediaSave?.cancel()
+        let scope = disk.scopeID
+        let table = disk.mediaTable
+        let revision = disk.mediaRevision
+        disk.mediaSave = Task(priority: .background) { [weak disk] in
+            guard !Task.isCancelled else { return }
+            let pending = await Self.prepareMedia(table, to: url)
+            guard !Task.isCancelled, let disk, disk.scopeID == scope, disk.mediaRevision == revision,
+                  !disk.volume.isEncrypted else { return }
+            try? pending?.commit()
+            disk.mediaSave = nil
+        }
+    }
+
+    nonisolated private static func prepareMedia(
+        _ table: MediaTable, to url: URL
+    ) async -> InventorySnapshot.Pending? {
+        try? InventorySnapshot.prepareData(table.encoded(), for: url)
     }
 
     /// Dropped when a disk locks, along with everything else about it.
     func dropMediaTable(for disk: Disk) {
         disk.mediaTable = MediaTable()
-        disk.mediaGatherer?.cancel()
-        disk.mediaGatherer = nil
+        cancelMedia(for: disk)
     }
 }
 
@@ -161,7 +262,12 @@ extension AppModel {
     /// evidence of anything (rule 2).
     func elsewhereSentence(for event: MediaEvents.Event, on disk: Disk) -> String? {
         guard let inventory = disk.inventory else { return nil }
-        let index = twinIndex
+        return Self.elsewhere(event, inventory: inventory, disk: disk.identity, index: twinIndex)
+    }
+
+    nonisolated static func elsewhere(
+        _ event: MediaEvents.Event, inventory: Inventory, disk: VolumeIdentity, index: Twins.Index
+    ) -> String? {
         guard index.diskCount > 1 else { return nil }
 
         /// One other disk, and how much of this event is on it.
@@ -173,7 +279,8 @@ extension AppModel {
 
         var byDisk: [VolumeIdentity: Elsewhere] = [:]
         for node in event.nodes {
-            let sightings = index.sightings(of: Int(node), in: inventory, on: disk.identity)
+            guard node > 0, node < inventory.count, !Task.isCancelled else { return nil }
+            let sightings = index.sightings(of: Int(node), in: inventory, on: disk).filter { $0.disk != disk }
             // One disk counted once per item, however many copies are on it.
             for identity in Set(sightings.map(\.disk)) {
                 guard let sighting = sightings.first(where: { $0.disk == identity }) else { continue }
@@ -200,7 +307,7 @@ extension AppModel {
     /// Adds every item in an event to the review list. A button somebody
     /// presses, never something that happens on its own (rule 3).
     func choose(_ nodes: [Int32], on disk: Disk) {
-        guard let inventory = disk.inventory else { return }
+        guard selectedDisk === disk, let inventory = disk.inventory else { return }
         for node in nodes where !review.contains(node: node, in: inventory) {
             review.toggle(node: node, in: inventory)
         }
@@ -211,8 +318,9 @@ extension AppModel {
     /// Not for a disk map or a disk that is not here: there is nothing to
     /// preview, and a screen of grey rectangles is not a feature.
     func sift(_ nodes: [Int32], on disk: Disk, stacks: [MediaGrouping.Stack] = []) {
-        guard !nodes.isEmpty, let inventory = disk.inventory else { return }
-        guard !disk.isMap, disk.volume.isMounted else { return }
+        guard !nodes.isEmpty, let inventory = disk.inventory, selectedDisk === disk,
+              nodes.allSatisfy({ $0 > 0 && $0 < inventory.count }) else { return }
+        guard !disk.isEjecting, !disk.isMap, disk.volume.isMounted else { return }
         sift.nodes = nodes
         sift.index = 0
         sift.stacks = stacks
@@ -245,7 +353,7 @@ extension AppModel {
 
     /// Whether there is anywhere to move things to.
     func canOffload(from disk: Disk) -> Bool {
-        guard !disk.isMap, disk.volume.isMounted else { return false }
+        guard disk.allowsFileChanges, !isTrashing, offloadRun == nil else { return false }
         return disks.contains {
             $0.identity != disk.identity && $0.volume.isMounted && !$0.volume.isReadOnly
                 && !$0.isMap
@@ -271,7 +379,7 @@ extension AppModel {
     /// somebody pressed a button that said it would.
     /// Opens each chosen file far enough to read the date out of its header.
     ///
-    /// **One of the three places DiskBop reads a file at all**, so which files
+    /// One of the three places DiskBop reads a file at all, so which files
     /// it opens has to be exactly the ones somebody pointed at. `items` are
     /// node numbers, and node numbers belong to one state of one index: a
     /// rescan between the sheet being filled in and the button being pressed
@@ -283,41 +391,76 @@ extension AppModel {
         generation: UInt64,
         onProgress: @escaping @MainActor (Int) -> Void
     ) async -> HeaderReader.Outcome {
-        guard let inventory = disk.inventory,
+        // A map's paths belong to somebody else's Mac. Nothing here is a
+        // file this person has, but the paths are ordinary ones — a
+        // `/Users/…/Documents` that exists on both machines resolves perfectly
+        // well on this one, to a different person's file. Reading dates opens
+        // what it is given, so without this it would open files nobody pointed
+        // at. The Reel hides the offer; the guard belongs next to the thing
+        // being guarded.
+        guard !disk.isEjecting, !disk.isMap, disk.volume.isMounted else { return HeaderReader.Outcome() }
+        guard !isReadingDates, let inventory = disk.inventory, disk.includes(inventory),
               inventory.generation == generation else { return HeaderReader.Outcome() }
+        let scope = disk.scopeID
+        // Registered before anything else, so that losing the disk part-way
+        // through stops it: see `DiskWork`.
+        let box = diskWork.begin(ScanToken(), on: disk.identity)
+        readStop = box
+        disk.readToken = box
         isReadingDates = true
         defer {
-            isReadingDates = false
-            readStop = nil
+            if readStop === box { isReadingDates = false; readStop = nil }
+            if disk.readToken === box { disk.readToken = nil }
+            diskWork.end(box, on: disk.identity)
         }
 
-        let wanted = items.map { item in
-            HeaderReader.Wanted(
-                fileID: item.fileID,
-                path: inventory.path(of: Int(item.node)),
-                isVideo: item.isVideo,
-                isCloudOnly: item.isCloudOnly
-            )
+        let wanted = await Self.wanted(items, in: inventory)
+        guard wanted.count == items.count, !box.isCancelled, disk.scopeID == scope else {
+            return HeaderReader.Outcome()
         }
         let modified = Dictionary(
             items.map { ($0.fileID, $0.modified) },
             uniquingKeysWith: { first, _ in first }
         )
         let lanes = HeaderReader.parallelism(for: disk.volume.mediaKind)
-        let box = ScanToken()
-        readStop = box
 
         let outcome = await HeaderReader.read(
             wanted,
             parallelism: lanes,
             isCancelled: { box.isCancelled },
-            onProgress: { done in Task { @MainActor in onProgress(done) } }
+            onProgress: { [weak disk] done in
+                Task { @MainActor in if disk?.readToken === box { onProgress(done) } }
+            }
         )
+        guard disk.scopeID == scope, disk.readToken === box, disk.inventory?.generation == generation,
+              !outcome.reads.isEmpty else { return outcome }
         var table = disk.mediaTable
         table.absorb(outcome.reads, modified: modified)
         disk.mediaTable = table
         saveMediaTable(for: disk)
         return outcome
+    }
+
+    nonisolated private static func wanted(
+        _ items: [MediaSet.Item], in inventory: Inventory
+    ) async -> [HeaderReader.Wanted] {
+        items.compactMap { item in
+            let node = Int(item.node)
+            guard node > 0, node < inventory.count, item.fileID == inventory.fileID[node],
+                  item.modified == inventory.modified[node], item.name == inventory.name(of: node),
+                  inventory.flags(of: node).isDisjoint(with: [
+                      .removed, .directory, .symbolicLink, .insidePackage,
+                  ]) else { return nil }
+            var value = HeaderReader.Wanted(
+                fileID: item.fileID,
+                path: inventory.path(of: node),
+                isVideo: item.isVideo,
+                isCloudOnly: item.isCloudOnly || inventory.flags(of: node).contains(.dataless)
+            )
+            value.deviceID = inventory.deviceID
+            value.modified = item.modified
+            return value
+        }
     }
 
     func stopReadingDates() {

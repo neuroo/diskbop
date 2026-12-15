@@ -16,21 +16,30 @@ import DiskBopCore
 @Observable
 final class AppModel {
 
-    /// The five ways of looking at one disk.
+    /// The ways of looking at one disk. Space is first and is where a disk
+    /// opens: somebody who opened this app is nearly always answering "what
+    /// is taking the room", and the other screens are what they turn to once
+    /// they know.
     enum DiskTab: String, Hashable, CaseIterable {
+        case space
+        case map
         case files
         case changes
         case strata
         case media
         case duplicates
+        case tools
 
         var label: String {
             switch self {
+            case .space: "Space"
+            case .map: "Map"
             case .files: "Files"
             case .changes: "Changes"
-            case .strata: "Strata"
+            case .strata: "By year"
             case .media: "Media"
             case .duplicates: "Duplicates"
+            case .tools: "AI & coding"
             }
         }
     }
@@ -43,6 +52,9 @@ final class AppModel {
     }
 
     let settings: Settings
+    // A sandboxed process's NSHomeDirectory can be the app container.
+    // Use this only to recognize paths in a user-authorized inventory.
+    var userHome = NSHomeDirectoryForUser(NSUserName()) ?? NSHomeDirectory()
     /// What the background agent says it is doing, and whether it is alive.
     /// See `AppModel+Agent.swift`: while it has a disk, the app does not
     /// watch that disk itself.
@@ -55,6 +67,8 @@ final class AppModel {
     /// capacity reading, so a disk being written to relaunched the agent every
     /// few seconds, forever. See `saveRecords`.
     @ObservationIgnored var lastWrittenRecords: Data?
+    /// What is reading each disk, so unplugging one stops it. See `DiskWork`.
+    @ObservationIgnored var diskWork = DiskWork()
     /// Every disk DiskBop knows about.
     ///
     /// Written by discovery, by an opened map, and by the sample data the
@@ -64,14 +78,21 @@ final class AppModel {
     var disks: [Disk] = []
     var route: Route = .disks
     var query = FileQuery()
-    private(set) var results = QueryResults.none
+    var results = QueryResults.none
+    var isQuerying = false
+    var queryPage = 0
+    @ObservationIgnored var queryTask: Task<Void, Never>?
+    @ObservationIgnored var pageCursors: [Int32] = []
+    @ObservationIgnored var pageRevision: UInt64?
+    @ObservationIgnored var queryDate = Date()
+    @ObservationIgnored var pageQuery: FileQuery?
     /// The folders between the scanned root and where we are now, root first.
     /// One entry means we are at the root.
-    private(set) var trail: [Int32] = [0]
+    var trail: [Int32] = [0]
     /// Which of a disk's screens is showing. The browsing location is
     /// shared between them, so opening a folder in Files and switching to
     /// Changes shows that folder's changes.
-    var tab: DiskTab = .files
+    var tab: DiskTab = .space
     /// What "now" is being compared with on the Changes screen.
     var comparisonDay: Date?
     /// Sheets that belong to the disk screen rather than to one row.
@@ -106,9 +127,6 @@ final class AppModel {
     /// The flag the header reader watches, so Stop reaches a task that is off
     /// the main actor.
     var readStop: ScanToken?
-    /// The flag the duplicate scan watches, so Stop reaches a task that is off
-    /// the main actor.
-    var duplicateStop: ScanToken?
     /// The row the keyboard is on. Separate from the review selection: moving
     /// through a list is not choosing anything.
     var focusedNode: Int32?
@@ -121,16 +139,21 @@ final class AppModel {
     /// at whatever now has those numbers.
     var review: ReviewSelection = .init()
     var lastOutcome: TrashOutcome?
+    @ObservationIgnored var postSpaceNotice: (SpaceNotice) -> Void = Notices.post
+    @ObservationIgnored var accessPicker: (URL, String, String) -> URL? = { url, message, prompt in
+        FolderAccess.request(startingAt: url, message: message, prompt: prompt)
+    }
+    @ObservationIgnored var trashDestination: TrashService.Destination = TrashService.trash
     /// Chosen for the Trash and waiting to be confirmed. Empty unless a
     /// confirmation is actually on screen.
     private(set) var pendingTrash: [ReviewSelection.Item] = []
     /// Which disk they were chosen on.
     ///
     /// A confirmation used to outlive the disk it belonged to: ask on one
-    /// disk, switch to another, confirm — and the right files moved while the
-    /// *other* disk's index absorbed the removal and wrote the change records.
-    /// Two indexes wrong from one click.
+    /// disk, switch to another, confirm — and the right files move while the
+    /// *other* disk's index absorbs the removal and writes the change records.
     private(set) var pendingTrashDisk: VolumeIdentity?
+    private var pendingScope: UUID?
     private(set) var isTrashing = false
 
     /// Captured from a view, because opening a SwiftUI window needs an
@@ -138,14 +161,15 @@ final class AppModel {
     /// have to be able to bring the window back after it is closed.
     var showWindow: (@MainActor () -> Void)?
 
-    private var capacityTimer: Timer?
+    private(set) var capacityTimer: Timer?
+    @ObservationIgnored var memoryMonitor: MemoryMonitor?
+    var underMemoryPressure = false
     /// Mounting and unmounting both trigger discovery, and a drive being
-    /// swapped fires both within a moment. Two of these interleaved would each
-    /// rebuild `disks` from a snapshot the other had already replaced.
-    /// One discovery at a time. Two overlapping ones would each rebuild the
-    /// list from their own snapshot, and the later answer would not always
-    /// win.
+    /// swapped fires both within a moment. Two interleaved would each rebuild
+    /// `disks` from a snapshot the other had already replaced.
     var isDiscovering = false
+    @ObservationIgnored var discoveryRequested = false
+    @ObservationIgnored var wantsCapacity = false
     /// Not `private`: the watching half of this model lives in
     /// `AppModel+Watching.swift`, and Swift's `private` stops at the file.
     var pendingChanges: [VolumeIdentity: Set<String>] = [:]
@@ -172,15 +196,26 @@ final class AppModel {
 
     /// Removes a disk from DiskBop entirely. Nothing on the disk changes.
     func forget(_ disk: Disk) {
+        release(disk)
+        clearFileData(for: disk)
+        clearHistory(on: disk)
+        disk.isWatching = false
+        disk.bookmark = nil
+        disk.toolFolders = [:]
+        disk.allowances = [:]
         StoredState.forget(disk.identity)
         disks.removeAll { $0.identity == disk.identity }
-        if route == .disk(disk.identity) { route = .drawer }
+        if route == .disk(disk.identity) { select(.drawer) }
+        scheduleCapacityChecks()
         saveRecords()
     }
 
     // MARK: - Lifecycle
 
     func start() {
+        memoryMonitor = MemoryMonitor { [weak self] level in
+            self?.memoryPressureChanged(level)
+        }
         Task {
             await refreshVolumes(readCapacity: true)
             scheduleCapacityChecks()
@@ -200,11 +235,13 @@ final class AppModel {
         // replaced rather than left at the old rate.
         capacityTimer?.invalidate()
         capacityTimer = nil
-        guard disks.contains(where: { $0.isWatching && $0.volume.connection == .internalDisk }) else {
+        guard disks.contains(where: {
+            $0.isWatching && $0.volume.isMounted && $0.volume.connection == .internalDisk
+        }) else {
             return
         }
-        let interval = settings.capacityInterval
-        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
+        let interval = max(60, settings.capacityInterval)
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in await self?.refreshCapacities(includingExternal: false) }
         }
         // A fifth of the interval, so the system can fold the wake-up in with
@@ -214,12 +251,19 @@ final class AppModel {
     }
 
     func stop() {
+        memoryMonitor = nil
+        cancelFileQuery()
         capacityTimer?.invalidate()
         capacityTimer = nil
         stopAgentBridge()
         for disk in disks {
-            disk.scanToken?.cancel()
-            disk.watcher?.stop()
+            disk.recoveryTask?.cancel()
+            cancelHistoryWork(on: disk)
+            disk.invalidateTools()
+            stopFileUpdates(for: disk)
+            cancelMedia(for: disk)
+            stopFindingDuplicates(on: disk)
+            diskWork.stopEverything(on: disk.identity)
             disk.grant?.release()
         }
     }
@@ -239,193 +283,104 @@ final class AppModel {
         disks.append(disk)
     }
 
-    // MARK: - Access
-
-    /// Gets a disk's folder back from the bookmark it was granted with.
-    func restoreAccess(for disk: Disk) {
-        guard disk.accessURL == nil, disk.volume.isMounted, let bookmark = disk.bookmark else { return }
-        guard let resolved = FolderAccess.resolve(bookmark) else {
-            disk.bookmark = nil
-            return
-        }
-        if let refreshed = resolved.refreshed { disk.bookmark = refreshed }
-        disk.grant = FolderAccess.Grant(url: resolved.url)
-        disk.accessURL = resolved.url
-    }
-
-    /// Asks for a folder to look at. The panel is the grant: there is no way
-    /// to obtain one without it, and the wording says what it is for before it
-    /// opens.
-    func requestAccess(for disk: Disk, wholeDisk: Bool) {
-        guard let volumeURL = disk.volume.url else { return }
-        let suggestion = wholeDisk ? volumeURL : (disk.volume.isRoot ? homeFolder() : volumeURL)
-        guard let url = FolderAccess.request(
-            startingAt: suggestion,
-            message: "Choose what DiskBop may look through on \(disk.volume.name). "
-                + "It reads names, sizes and dates — never the contents of your files."
-        ) else { return }
-
-        disk.grant?.release()
-        disk.grant = FolderAccess.Grant(url: url)
-        disk.accessURL = url
-        disk.bookmark = FolderAccess.bookmark(for: url)
-        disk.isWatching = true
-        saveRecords()
-        Task { await scan(disk) }
-    }
-
-    private func homeFolder() -> URL {
-        URL(filePath: NSHomeDirectory())
-    }
-
     // MARK: - Moving things to the Trash
 
-    /// Asks for one or more items to be moved to the Trash.
-    ///
-    /// Nothing is moved here. With confirmation on — which is the default —
-    /// this only puts the request on screen; with it off it goes straight
-    /// through, because someone who turned that switch off did it on purpose
-    /// and the Trash is still the undo.
-    func requestTrash(_ nodes: [Int32]) {
-        // A disk map is a list of someone else's files. There is nothing here
-        // to move, and offering to would be a lie.
-        guard let disk = selectedDisk, !disk.isMap, let inventory = disk.inventory else { return }
+    /// Direct actions in the map and context menus always preview their
+    /// exact target. A directory move includes even filtered or hidden files.
+    func requestTrash(_ nodes: [Int32], alwaysConfirm: Bool = false) {
+        guard !isTrashing, offloadRun == nil, let disk = selectedDisk, disk.allowsFileChanges,
+              let inventory = disk.inventory else { return }
         let items = ReviewSelection.items(for: nodes, in: inventory)
         guard !items.isEmpty else { return }
-        if settings.confirmsBeforeTrash {
+        lastOutcome = nil
+        if settings.confirmsBeforeTrash || alwaysConfirm || items.contains(where: \.isDirectory) {
+            pendingScope = disk.scopeID
             pendingTrash = items
             pendingTrashDisk = disk.identity
         } else {
-            Task { await moveToTrash(items) }
+            submitTrash(items, on: disk)
         }
     }
 
     func confirmPendingTrash() {
         let items = pendingTrash
         let owner = pendingTrashDisk
+        let scope = pendingScope
         cancelPendingTrash()
         // The disk moved out from under the question. Nothing happens, which
         // is the only safe answer: the files belong to one disk and the
         // bookkeeping would land on another.
-        guard !items.isEmpty, owner == selectedDisk?.identity else { return }
-        Task { await moveToTrash(items) }
+        guard !items.isEmpty, let disk = selectedDisk, owner == disk.identity,
+              scope == disk.scopeID else { return }
+        submitTrash(items, on: disk)
+    }
+
+    private func submitTrash(_ items: [ReviewSelection.Item], on disk: Disk) {
+        let scope = disk.scopeID
+        Task {
+            guard selectedDisk === disk, disk.scopeID == scope else { return }
+            await moveToTrash(items)
+        }
     }
 
     func cancelPendingTrash() {
         pendingTrash = []
         pendingTrashDisk = nil
+        pendingScope = nil
     }
 
     /// The one place anything actually moves.
     func moveToTrash(_ items: [ReviewSelection.Item]) async {
-        guard let disk = selectedDisk, !disk.isMap, !isTrashing else { return }
+        guard offloadRun == nil, let disk = selectedDisk, disk.allowsFileChanges, !isTrashing,
+              let inventory = disk.inventory, !items.isEmpty else { return }
+        let root = inventory.rootPath
+        let prefix = root == "/" ? "/" : root + "/"
+        guard items.allSatisfy({ item in
+            if item.node == -1 { return review.items[item.path] == item }
+            return item.path.hasPrefix(prefix) && item.path != root
+                && item.deviceID == inventory.deviceID
+        }) else { return }
+        let scope = disk.scopeID
+        let token = diskWork.begin(ScanToken(), on: disk.identity)
         isTrashing = true
-        defer { isTrashing = false }
-
-        let outcome = await TrashService.move(items)
-        lastOutcome = outcome
-        let moved = Set(outcome.moved)
-        let now = Date()
-        // Told apart from a file that merely vanished, because "DiskBop moved
-        // this to the Trash for you" is a different answer to "where did it
-        // go" than "it disappeared".
-        record(items.filter { moved.contains($0.path) }.map { item in
-            FileChange(
-                noticedAt: now,
-                previousCheck: disk.lastCheckedAt ?? now,
-                operation: .trashed,
-                fileID: item.fileID,
-                parentFileID: 0,
-                name: item.name,
-                path: item.path,
-                allocatedSize: item.allocated,
-                modified: item.modified
-            )
-        }, for: disk)
-        for item in items where moved.contains(item.path) {
-            review.remove(item)
+        defer {
+            diskWork.end(token, on: disk.identity)
+            isTrashing = false
         }
-        await absorb(outcome, for: disk)
-    }
 
-    /// Brings a disk back into line after items were moved to the Trash.
-    ///
-    /// The folders they came out of are marked changed and re-read, which is
-    /// the same path a change from anywhere else takes — so the list updates
-    /// at once instead of waiting for a watcher that may not be running, and
-    /// the totals above them come down by exactly what left.
-    func absorb(_ outcome: TrashOutcome, for disk: Disk) async {
-        await refreshCapacity(of: disk)
-        guard !outcome.moved.isEmpty, disk.inventory != nil else { return }
-        let folders = Set(outcome.moved.map { URL(filePath: $0).deletingLastPathComponent().path })
-        pendingChanges[disk.identity, default: []].formUnion(folders)
-        await applyPendingChanges(for: disk.identity)
+        let outcome = await TrashService.move(items, using: trashDestination, token: token)
+        guard disk.scopeID == scope, !token.isCancelled else { return }
+        if selectedDisk === disk { lastOutcome = outcome }
+        await reflectMoves(outcome, items: items, on: disk)
     }
 
     // MARK: - Browsing and searching
 
-    /// The two modes, and what picks between them.
-    ///
-    /// With no filter set, a folder is *browsed*: its contents listed, folders
-    /// included, each carrying the total of everything below it. Set any
-    /// filter and the same folder is *searched* instead, recursively, for
-    /// files matching it. One control scheme, two questions — "what is in
-    /// here" and "where are the big old things in here" — and neither goes
-    /// near the filesystem.
-    /// Runs the query behind the file list, on this thread.
-    ///
-    /// **Deliberately not off it.** Searching reads the whole index, and this
-    /// was moved to a thread of its own to keep a keystroke off the one that
-    /// draws — which worked, and showed the previous answer while the new one
-    /// was on its way. The filter chips said "at least 954 MiB" over a list
-    /// that still held a 17 MiB PDF, which is the app saying something untrue
-    /// about somebody's disk; `ScreenshotTests.filteredScreen` rendered it and
-    /// that is how it was caught.
-    ///
-    /// The number that settles it: a search of **five million entries — the
-    /// largest index `Settings.maximumEntries` allows — is 23 ms**, so the
-    /// worst case anybody can reach is one dropped frame per keystroke.
-    /// `ThroughputTests.filterMillionEntries` keeps that figure honest. A
-    /// hitch on the biggest disk there is beats a wrong list on every disk.
-    func runQuery() {
-        guard let disk = selectedDisk, let inventory = disk.inventory else {
-            results = .none
-            trail = [0]
-            return
-        }
-        // The floor and hidden files are settings, not controls: they belong
-        // to the person rather than to this particular look at this disk.
-        query.minimumVisibleBytes = settings.minimumVisibleBytes
-        query.includeHidden = settings.showsHiddenFiles
-        if query.isSearching {
-            results = InventoryQuery.run(
-                query,
-                on: inventory,
-                twins: query.elsewhere == .any ? nil : twinIndex,
-                disk: disk.identity
-            )
-        } else {
-            results = InventoryQuery.browse(
-                query.scope,
-                in: inventory,
-                children: childIndex(for: disk, inventory: inventory),
-                query: query
-            )
-        }
-        trail = InventoryQuery.trail(to: query.scope, in: inventory)
-        dropCursorIfGone()
-    }
-
-    /// A cursor pointing at a row that is no longer listed is worse than no
-    /// cursor at all.
-    private func dropCursorIfGone() {
-        if let focusedNode, !results.nodes.contains(focusedNode) { self.focusedNode = nil }
-    }
-
     /// Normally prebuilt when the index changes. Building it here is the
     /// fallback for the first browse after a snapshot is loaded.
+    /// The map a screen needs to walk down this disk, built once and kept.
+    func childIndex(for disk: Disk) -> ChildIndex {
+        guard let inventory = disk.inventory else {
+            return ChildIndex(Inventory.empty(root: disk.volume.url ?? URL(filePath: "/")))
+        }
+        return childIndex(for: disk, inventory: inventory)
+    }
+
+    /// The map for *this* inventory, never merely the one the disk is holding.
+    ///
+    /// A `ChildIndex` is a bag of node numbers, and node numbers belong to one
+    /// state of one index. A scan assigns the new inventory and then awaits its
+    /// new map, so for the length of that await the disk holds an inventory
+    /// and a map that do not go together — and a map built from a larger index
+    /// hands out node numbers past the end of a smaller one's columns. That is
+    /// not a wrong answer, it is a read off the end of a 32 MB array, and it
+    /// segfaulted the app while a scan was running.
+    ///
+    /// `accounts(for:)` is the same check `InventoryRefresh` has always made
+    /// before reading a carried map. It was `internal`, so the app could not
+    /// make it.
     private func childIndex(for disk: Disk, inventory: Inventory) -> ChildIndex {
-        if let existing = disk.childIndex { return existing }
+        if let existing = disk.childIndex, existing.accounts(for: inventory) { return existing }
         let built = ChildIndex(inventory)
         disk.childIndex = built
         return built
@@ -433,21 +388,39 @@ final class AppModel {
 
     /// Goes into a folder. Files and packages are not folders to go into.
     func open(folder node: Int32) {
-        guard let inventory = selectedDisk?.inventory,
-              InventoryQuery.isNavigable(node, in: inventory) else { return }
+        guard let disk = selectedDisk, let inventory = disk.inventory else { return }
+        if node > 0, Int(node) < inventory.count, inventory.flags(of: Int(node)).contains(.unreadable) {
+            chooseSkippedFolder(node, on: disk, in: inventory)
+            return
+        }
+        guard InventoryQuery.isNavigable(node, in: inventory) else { return }
         query.scope = node
         focusedNode = nil
         runQuery()
     }
 
+    func resetDiskSelection() {
+        cancelPendingTrash()
+        review.clear()
+        focusedNode = nil
+        lastOutcome = nil
+        offloadOutcome = nil
+        sift = SiftState()
+        expandedStacks.removeAll()
+        mediaQuery = MediaQuery()
+        isShowingAllowances = false
+        isOpeningList = false
+        isShowingYear = false
+    }
+
     func select(_ route: Route) {
         guard route != self.route else { return }
         // A question about one disk's files has no meaning on another's.
-        cancelPendingTrash()
+        resetDiskSelection()
         self.route = route
-        query.scope = 0
+        query = FileQuery()
         query.sort = settings.defaultSort
-        tab = .files
+        tab = .space
         comparisonDay = nil
         runQuery()
     }

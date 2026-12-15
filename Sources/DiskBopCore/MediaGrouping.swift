@@ -7,9 +7,9 @@ import Foundation
 
 /// Stacks: items that belong together closely enough to be shown as one cell.
 ///
-/// Two kinds, and neither of them looks at a picture. A **burst** is shots
-/// within three seconds of each other on the same camera. **Same shot, other
-/// sizes** is one base name with several extensions or copies beside it. Both
+/// Two kinds, and neither of them looks at a picture. A burst is shots
+/// within three seconds of each other on the same camera. Same shot, other
+/// sizes is one base name with several extensions or copies beside it. Both
 /// are stated as what they are wherever they appear, because "the same
 /// picture" is a claim DiskBop cannot make and does not make.
 public enum MediaGrouping {

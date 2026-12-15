@@ -14,13 +14,13 @@ import Testing
 extension ScreenshotTests {
 
     @Test("the same file twice", .enabled(if: isEnabled))
-    func duplicatesScreen() throws {
+    func duplicatesScreen() async throws {
         let model = SampleDisks.model()
         model.tab = .duplicates
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
 
-        // **Files that could plausibly be the same file.** This used to take
+        // Files that could plausibly be the same file. This used to take
         // the three largest in the tree, which put a `.zip` and two `.mov`s in
         // one group as byte-identical — nonsense on the one screen whose whole
         // job is to be believed, and the picture the README shows.
@@ -55,7 +55,7 @@ extension ScreenshotTests {
         disk.duplicates = report
         disk.duplicatesOfIndex = inventory.generation
 
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 760),
             named: "26-duplicates"

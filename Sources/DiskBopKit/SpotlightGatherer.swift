@@ -8,7 +8,7 @@ import DiskBopCore
 
 /// What macOS already wrote down about the photos and videos in a scope.
 ///
-/// **This does not open a file.** Spotlight opened them when it indexed the
+/// This does not open a file. Spotlight opened them when it indexed the
 /// disk; this asks what it recorded — the date taken, the camera, the pixel
 /// size, the last time something opened it. One query per scope, no standing
 /// subscription, and after that only the files that actually changed are
@@ -29,6 +29,7 @@ final class SpotlightGatherer: NSObject {
         var isScreenCapture: Bool
     }
 
+    nonisolated let stop = ScanToken()
     private var query: NSMetadataQuery?
     private var continuation: CheckedContinuation<[Record], Never>?
     /// How many Spotlight has handed over so far, for the line in the header.
@@ -40,6 +41,32 @@ final class SpotlightGatherer: NSObject {
     /// is named here rather than left out: a screenshot macOS marked is the
     /// most reliable way to know one.
     nonisolated static let screenCaptureKey = "kMDItemIsScreenCapture"
+
+    /// Images or movies, as an OR of equalities.
+    ///
+    /// Not `kMDItemContentTypeTree IN {…}`, which is the obvious spelling and
+    /// **crashes the app**. `NSMetadataQuery` translates its predicate into
+    /// Spotlight's own query language when it starts, and an operator it
+    /// cannot express makes `generateMetadataDescription` raise an
+    /// `NSException` from inside `startQuery()`. Swift cannot catch one, so it
+    /// goes straight past every `do`/`catch` here, out through whatever was on
+    /// the stack — a SwiftUI layout pass, in the crash that found this — and
+    /// into `+[NSApplication _crashOnException:]`.
+    ///
+    /// The rule that follows is bigger than this predicate: **a query handed
+    /// to `NSMetadataQuery` is not checked by the compiler and cannot be
+    /// recovered from at runtime.** Build it out of equality and the
+    /// documented compound forms, and change it only with
+    /// `SpotlightPredicateTests` in front of you — that test starts a real
+    /// query on a real temporary folder, which is the only thing that proves
+    /// the predicate is one Spotlight will accept.
+    nonisolated static var mediaPredicate: NSPredicate {
+        NSCompoundPredicate(
+            orPredicateWithSubpredicates: ["public.image", "public.movie"].map {
+                NSPredicate(format: "%K == %@", kMDItemContentTypeTree as String, $0)
+            }
+        )
+    }
 
     nonisolated static let attributes: [String] = [
         kMDItemPath as String,
@@ -71,10 +98,7 @@ final class SpotlightGatherer: NSObject {
 
             let query = NSMetadataQuery()
             query.searchScopes = [scope]
-            query.predicate = NSPredicate(
-                format: "kMDItemContentTypeTree IN %@",
-                ["public.image", "public.movie"]
-            )
+            query.predicate = Self.mediaPredicate
             query.valueListAttributes = Self.attributes
             query.notificationBatchingInterval = 0.5
             self.query = query
@@ -109,6 +133,7 @@ final class SpotlightGatherer: NSObject {
 
     /// Stops a query that is still running. Leaving the tab does this.
     func cancel() {
+        stop.cancel()
         query?.stop()
         query = nil
         continuation?.resume(returning: [])
@@ -125,13 +150,25 @@ final class SpotlightGatherer: NSObject {
         guard let query else { return }
         query.disableUpdates()
         query.stop()
+        Task { [weak self] in await self?.collect(query) }
+    }
+
+    /// NSMetadataItem stays on the main actor. Let clicks, view dismissal,
+    /// and cancellation run between short batches of result extraction.
+    private func collect(_ query: NSMetadataQuery) async {
+        let count = query.resultCount
         var records: [Record] = []
-        records.reserveCapacity(query.resultCount)
-        for index in 0..<query.resultCount {
+        records.reserveCapacity(count)
+        for index in 0..<count {
+            if index.isMultiple(of: 128) {
+                await Task.yield()
+                guard self.query === query else { return }
+            }
             guard let item = query.result(at: index) as? NSMetadataItem else { continue }
             guard let record = Self.record(from: item) else { continue }
             records.append(record)
         }
+        guard self.query === query else { return }
         self.query = nil
         continuation?.resume(returning: records)
         continuation = nil
@@ -193,29 +230,36 @@ extension MediaTable {
         matching inventory: Inventory,
         children: ChildIndex
     ) {
+        let matches = children.resolve(paths: records.map(\.path), in: inventory)
         for record in records {
-            guard let node = children.node(for: record.path, in: inventory) else { continue }
+            guard let node = matches[record.path], node > 0 else { continue }
             let at = Int(node)
-            guard !inventory.flags(of: at).contains(.removed) else { continue }
-            var entry = self[inventory.fileID[at]] ?? Entry()
-            entry.modified = inventory.modified[at]
-            entry.source.insert(.spotlight)
-            if let taken = record.taken {
-                entry.taken = Inventory.referenceSeconds(fromUnix: Int64(taken.timeIntervalSince1970))
-            }
-            if let opened = record.lastOpened {
-                entry.lastOpened = Inventory.referenceSeconds(
-                    fromUnix: Int64(opened.timeIntervalSince1970)
-                )
-            }
-            entry.width = record.width
-            entry.height = record.height
-            entry.duration = record.duration
-            entry.camera = intern(record.camera)
-            entry.codec = intern(record.codec)
-            if record.isScreenCapture { entry.source.insert(.screenCapture) }
-            set(entry, for: inventory.fileID[at])
+            guard inventory.flags(of: at).isDisjoint(with: [
+                .removed, .symbolicLink, .directory, .insidePackage, .unreadable,
+            ]) else { continue }
+            absorb(record, at: at, in: inventory)
         }
         gatheredAt = Date()
+    }
+
+    mutating func absorb(_ record: SpotlightGatherer.Record, at: Int, in inventory: Inventory) {
+        var entry = self[inventory.fileID[at]] ?? Entry()
+        entry.modified = inventory.modified[at]
+        entry.source.insert(.spotlight)
+        if let taken = record.taken {
+            entry.taken = Inventory.referenceSeconds(fromUnix: Int64(taken.timeIntervalSince1970))
+        }
+        if let opened = record.lastOpened {
+            entry.lastOpened = Inventory.referenceSeconds(
+                fromUnix: Int64(opened.timeIntervalSince1970)
+            )
+        }
+        entry.width = record.width
+        entry.height = record.height
+        entry.duration = record.duration
+        entry.camera = intern(record.camera)
+        entry.codec = intern(record.codec)
+        if record.isScreenCapture { entry.source.insert(.screenCapture) }
+        set(entry, for: inventory.fileID[at])
     }
 }

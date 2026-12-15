@@ -16,6 +16,15 @@ struct GapSection<Heading: View>: View {
     @Binding var isExpanded: Bool
     @ViewBuilder var heading: (String) -> Heading
 
+    private func summary(_ gap: GapReport) -> String {
+        let count = gap.affected ?? gap.changes.count
+        let totals = "+\(ByteText.short(gap.bytesAdded))  −\(ByteText.short(gap.bytesRemoved))"
+        if count == 0 { return totals }
+        let folders = count == 1 ? "1 folder" : "\(count.formatted()) folders"
+        let limited = gap.changes.count < count ? " · showing the largest \(gap.changes.count)" : ""
+        return totals + " · " + folders + limited + (gap.partial ? " · partial" : "")
+    }
+
     var body: some View {
         if let gap, !gap.isEmpty {
             heading("While DiskBop wasn't running")
@@ -30,9 +39,7 @@ struct GapSection<Heading: View>: View {
                         Text(gap.sentence)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Palette.ink)
-                        Text("+\(ByteText.short(gap.bytesAdded)), "
-                            + "−\(ByteText.short(gap.bytesRemoved)), in "
-                            + "\(Count.items(gap.changes.count)) folders.")
+                        Text(summary(gap))
                             .font(.system(size: 11))
                             .foregroundStyle(Palette.inkFaint)
                     }

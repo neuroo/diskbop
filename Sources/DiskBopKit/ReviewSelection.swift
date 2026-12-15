@@ -20,6 +20,8 @@ final class ReviewSelection {
     /// copied out of the index. Node numbers move when an index is rebuilt;
     /// a path and an identity do not.
     struct Item: Identifiable, Hashable, Sendable {
+        /// `-1` for an item that did not come from the index — an app's
+        /// leftovers, found by looking rather than by browsing.
         let node: Int32
         let path: String
         let name: String
@@ -31,14 +33,32 @@ final class ReviewSelection {
         let modified: Int32
         let isPackage: Bool
         let isDirectory: Bool
+        var deviceID: Int32 = 0
+        var isCloudOnly = false
+        var needsLocalFile = false
 
         var id: String { path }
     }
 
-    private(set) var items: [String: Item] = [:]
+    private(set) var revision: UInt64 = 0
+    @ObservationIgnored private var sorted: [Item]?
+    private(set) var items: [String: Item] = [:] {
+        didSet {
+            revision &+= 1
+            sorted = nil
+        }
+    }
 
     var chosen: [Item] {
-        items.values.sorted { $0.allocated > $1.allocated }
+        // A non-observed cache still needs to track mutations when read
+        // inside a SwiftUI body.
+        _ = revision
+        if let sorted { return sorted }
+        let result = items.values.sorted {
+            $0.allocated == $1.allocated ? $0.path < $1.path : $0.allocated > $1.allocated
+        }
+        sorted = result
+        return result
     }
 
     var count: Int { items.count }
@@ -51,7 +71,8 @@ final class ReviewSelection {
     /// unticked: clicking it added the package, and the checkbox — looking up
     /// the file's own path — never found it.
     func contains(node: Int32, in inventory: Inventory) -> Bool {
-        items[inventory.path(of: inventory.reviewableNode(for: Int(node)))] != nil
+        guard !items.isEmpty, node > 0, Int(node) < inventory.count else { return false }
+        return items[inventory.path(of: inventory.reviewableNode(for: Int(node)))] != nil
     }
 
     /// Adds or removes one item, keeping the set free of overlaps.
@@ -60,16 +81,60 @@ final class ReviewSelection {
     /// choosing something already covered by a chosen folder does nothing:
     /// either way the same bytes are counted once and moved once.
     func toggle(node: Int32, in inventory: Inventory) {
+        guard node > 0, Int(node) < inventory.count,
+              !inventory.flags(of: Int(node)).contains(.removed) else { return }
         let item = makeItem(node: node, in: inventory)
         if items.removeValue(forKey: item.id) != nil { return }
         if isCovered(item.path) { return }
-        let prefix = item.path + "/"
-        items = items.filter { !$0.key.hasPrefix(prefix) }
-        items[item.id] = item
+        add([item])
+    }
+
+    /// Puts items in that did not come out of an index.
+    ///
+    /// Everything else here is chosen from the file list, so it has a node
+    /// number and its identity is the index's. An app's leftovers are found by
+    /// looking in Library rather than by browsing, so they arrive as paths —
+    /// and `node` is `-1` to say exactly that, because a node number they do
+    /// not have would be a node number belonging to something else.
+    ///
+    /// They go through the same review sheet and the same identity re-check
+    /// immediately before anything moves, which is what makes them safe.
+    func add(_ newItems: [Item]) {
+        for item in newItems where !isCovered(item.path) && !StorageBoundary.isInTrash(item.path) {
+            if item.isDirectory {
+                let prefix = item.path + "/"
+                items = items.filter { !$0.key.hasPrefix(prefix) }
+            }
+            items[item.id] = item
+        }
     }
 
     func remove(_ item: Item) {
         items.removeValue(forKey: item.id)
+    }
+
+    /// One pass over Review even for thousands of individually moved files.
+    func removeMoved(_ paths: Set<String>) {
+        guard !paths.isEmpty, !items.isEmpty else { return }
+        items = items.filter { path, _ in
+            var candidate = path[...]
+            while !candidate.isEmpty {
+                if paths.contains(String(candidate)) { return false }
+                guard let end = candidate.lastIndex(of: "/") else { break }
+                candidate = candidate[..<end]
+            }
+            return true
+        }
+    }
+
+    /// Unchoose a kept file and any parent that would take it along.
+    func protect(_ path: String) {
+        var current = path[...]
+        while !current.isEmpty {
+            items.removeValue(forKey: String(current))
+            guard let slash = current.lastIndex(of: "/") else { return }
+            current = current[..<slash]
+        }
     }
 
     func clear() {
@@ -78,14 +143,23 @@ final class ReviewSelection {
 
     /// True when a chosen folder already contains this path.
     private func isCovered(_ path: String) -> Bool {
-        items.keys.contains { path.hasPrefix($0 + "/") }
+        guard !items.isEmpty else { return false }
+        var parent = path[...]
+        while let split = parent.lastIndex(of: "/"), split != parent.startIndex {
+            parent = parent[..<split]
+            if items[String(parent)]?.isDirectory == true { return true }
+        }
+        return false
     }
 
     /// Items the current results do not show, so the review screen can say so
     /// instead of presenting a list someone cannot reconcile with the window
     /// behind it.
     func hiddenFrom(_ results: QueryResults, in inventory: Inventory) -> [Item] {
-        let shown = Set(results.nodes.map { inventory.path(of: Int($0)) })
+        let shown = Set(results.nodes.compactMap { node -> String? in
+            guard node > 0, Int(node) < inventory.count else { return nil }
+            return inventory.path(of: inventory.reviewableNode(for: Int(node)))
+        })
         return chosen.filter { !shown.contains($0.path) }
     }
 
@@ -94,8 +168,13 @@ final class ReviewSelection {
     /// and trashing from the review list cannot disagree.
     static func items(for nodes: [Int32], in inventory: Inventory) -> [Item] {
         let selection = ReviewSelection()
-        for node in nodes {
-            selection.toggle(node: node, in: inventory)
+        var seen = Set<Int>()
+        for node in nodes where node > 0 && Int(node) < inventory.count {
+            let item = inventory.reviewableNode(for: Int(node))
+            guard !inventory.flags(of: Int(node)).contains(.removed), seen.insert(item).inserted else {
+                continue
+            }
+            selection.toggle(node: Int32(item), in: inventory)
         }
         return selection.chosen
     }
@@ -115,7 +194,9 @@ final class ReviewSelection {
             fileID: inventory.fileID[index],
             modified: inventory.modified[index],
             isPackage: flags.contains(.package),
-            isDirectory: flags.contains(.directory)
+            isDirectory: flags.contains(.directory),
+            deviceID: inventory.deviceID,
+            isCloudOnly: flags.contains(.dataless)
         )
     }
 }

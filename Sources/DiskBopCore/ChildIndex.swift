@@ -3,8 +3,6 @@
 //  DiskBopCore
 //
 
-import Foundation
-
 /// Parent-to-children: what the columns cannot answer on their own.
 ///
 /// The inventory itself stores only the parent of each node, which is all the
@@ -17,7 +15,7 @@ import Foundation
 /// allocate an array per folder, which measured slower than the refresh it was
 /// there to serve.
 ///
-/// A refresh **patches** this map rather than rebuilding it. Rebuilding cost
+/// A refresh patches this map rather than rebuilding it. Rebuilding cost
 /// 6.9 ms at a million entries and 26 ms at three million, on every refresh,
 /// whatever changed — the one per-refresh cost that scaled with the disk
 /// instead of with the change. A folder that gains a child gets a row in
@@ -27,12 +25,12 @@ import Foundation
 ///
 /// Two measurements shaped it, both over a million entries:
 ///
-/// - **The row lookup is gated by a bitmap, not by the dictionary.** Asking
+/// - The row lookup is gated by a bitmap, not by the dictionary. Asking
 ///   the dictionary about every node during a full walk of the tree costs
 ///   29 ms — four times the rebuild it was meant to save. One bit per node,
 ///   tested first, costs 0.6 ms and is only allocated once something is
 ///   actually patched.
-/// - **Above four thousand patched folders the map is rebuilt instead.** At
+/// - Above four thousand patched folders the map is rebuilt instead. At
 ///   4,096 rows a full walk is 7.37 ms against 7.35 ms with none, and the rows
 ///   hold 352 KB; at 65,536 the walk is 8.58 ms and the rows 5.6 MB, which is
 ///   more than the rebuild is worth avoiding.
@@ -55,6 +53,12 @@ public struct ChildIndex: Sendable {
     /// that answering from a row is still one slice rather than two ranges
     /// somebody has to remember to read both of.
     private var patched: [Int32: [Int32]]
+    /// How many node numbers those rows hold between them.
+    ///
+    /// A row is a folder's **whole** child list, not the tail it gained, so
+    /// one patch to a folder of a hundred thousand names copies four hundred
+    /// kilobytes. Counting rows says nothing about that.
+    private var patchedItems: Int
     /// One bit per node: is there a row in `patched` for it? Empty until the
     /// first patch, because an all-zero bitmap on every index would be
     /// 125 KB a million entries to say "no".
@@ -73,6 +77,7 @@ public struct ChildIndex: Sendable {
         start = [Int32](repeating: 0, count: count + 1)
         items = [Int32](repeating: 0, count: max(count - 1, 0))
         patched = [:]
+        patchedItems = 0
         patchedBits = []
         nodeCount = count
         guard count > 1 else { return }
@@ -84,13 +89,18 @@ public struct ChildIndex: Sendable {
         for node in 1...count {
             start[node] += start[node - 1]
         }
-        var cursor = start
-        for node in 1..<count {
+        // Fill each row backwards from its end. These offsets then
+        // point to row starts. Slide them one slot to the left instead
+        // of copying another Int32 per indexed item for a scratch cursor.
+        let end = start[count]
+        for node in stride(from: count - 1, through: 1, by: -1) {
             let owner = Int(inventory.parent[node])
             guard owner >= 0 else { continue }
-            items[Int(cursor[owner])] = Int32(node)
-            cursor[owner] += 1
+            start[owner + 1] -= 1
+            items[Int(start[owner + 1])] = Int32(node)
         }
+        for node in 0..<count { start[node] = start[node + 1] }
+        start[count] = end
     }
 
     /// The slice itself, not a copy of it. Wrapping this in `Array(…)` was a
@@ -108,18 +118,22 @@ public struct ChildIndex: Sendable {
     /// walking down from the root, so a path that leaves the scanned scope
     /// simply does not resolve rather than matching something else.
     public func node(for path: String, in inventory: Inventory) -> Int32? {
+        guard accounts(for: inventory), !inventory.isEmpty else { return nil }
         let root = inventory.rootPath
-        let path = Inventory.normalized(URL(filePath: path))
-        // On a component boundary, not on characters: "/Volumes/Photos-backup"
-        // starts with "/Volumes/Photos" and is a different disk.
-        guard path == root || path.hasPrefix(root + "/") else { return nil }
-        let remainder = Substring(path.dropFirst(root.count))
+        let prefix = root == "/" ? "/" : root + "/"
+        if path == root || path == prefix { return 0 }
+        guard path.hasPrefix(prefix) else { return nil }
+        var remainder = path.dropFirst(prefix.count)
+        if remainder.last == "/" { remainder.removeLast() }
+        guard !remainder.isEmpty else { return nil }
 
         var current: Int32 = 0
-        for component in remainder.split(separator: "/") {
+        for component in remainder.split(separator: "/", omittingEmptySubsequences: false) {
+            guard !component.isEmpty else { return nil }
             let wanted = Array(component.utf8)
             guard let next = children(of: current).first(where: { child in
-                inventory.nameMatches(Int(child), wanted)
+                !inventory.flags(of: Int(child)).contains(.removed)
+                    && inventory.nameMatches(Int(child), wanted)
             }) else { return nil }
             current = next
         }
@@ -135,7 +149,7 @@ public struct ChildIndex: Sendable {
     /// node numbers that have moved, and reading it would hand somebody the
     /// wrong folder's contents. One comparison, so a refresh can simply refuse
     /// a map it was handed in error and build its own.
-    func accounts(for inventory: Inventory) -> Bool {
+    public func accounts(for inventory: Inventory) -> Bool {
         generation == inventory.generation && nodeCount == inventory.count
     }
 
@@ -151,9 +165,11 @@ public struct ChildIndex: Sendable {
         guard index >= 0 else { return }
         if hasRow(index) {
             patched[owner, default: []].append(child)
+            patchedItems += 1
         } else {
             var row = Array(children(of: owner))
             row.append(child)
+            patchedItems += row.count
             patched[owner] = row
             setRow(index)
         }
@@ -161,7 +177,28 @@ public struct ChildIndex: Sendable {
 
     /// True once carrying the rows costs more than rebuilding the columns.
     /// See the note above for the two figures that chose four thousand.
-    var wantsRebuild: Bool { patched.count > 4096 }
+    /// When carrying the patch has stopped being cheaper than rebuilding.
+    ///
+    /// Two limits, because one of them was measuring the wrong thing. The row
+    /// count came from a tree of about eighty-six children a folder, where
+    /// 4,096 rows held 352 KB. A real disk has folders with tens of thousands
+    /// of names in them, and a row is the folder's whole list: a running app
+    /// was found holding **2,415 rows and 157 MB** — four hundred and fifty
+    /// times the budget, and nowhere near the row limit that would have
+    /// rebuilt it.
+    ///
+    /// So the second limit counts node numbers. A quarter of the index is the
+    /// line: past it the patch has copied a quarter of every child list there
+    /// is, and the rebuild that replaces the whole thing is one linear pass of
+    /// a few milliseconds against megabytes held for as long as the app is
+    /// open.
+    var wantsRebuild: Bool {
+        patched.count > 4096 || patchedItems > max(nodeCount / 4, Self.alwaysCarry)
+    }
+
+    /// Below this the rows are a quarter of a megabyte and carrying them is
+    /// obviously right, whatever share of a small index they come to.
+    private static let alwaysCarry = 65_536
 
     private func hasRow(_ index: Int) -> Bool {
         let word = index >> 6

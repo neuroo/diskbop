@@ -222,6 +222,7 @@ struct AppModelTests {
         let disk = mountedDisk(at: fixture.root, name: "Audit trash skip")
         showing(disk, in: model)
         await model.scan(disk)
+        model.trashDestination = ModelFixtures.trash(in: fixture.root)
         model.settings.confirmsBeforeTrash = false
 
         let inventory = try #require(disk.inventory)
@@ -238,12 +239,6 @@ struct AppModelTests {
         ))
         // The index caught up without a rescan, so the row is gone from the list.
         #expect(!model.results.nodes.contains(Int32(node)))
-
-        if let trash = try? FileManager.default.url(
-            for: .trashDirectory, in: .userDomainMask, appropriateFor: nil, create: false
-        ) {
-            try? FileManager.default.removeItem(at: trash.appending(path: "diskbop-test-direct.bin"))
-        }
     }
 
     @Test("small files are left out, and counted")
@@ -403,9 +398,18 @@ struct AppModelTests {
         let message = try #require(disk.failure)
         #expect(!message.isEmpty)
 
-        // Discovery runs on every mount and unmount, anywhere.
-        await model.refreshVolumes(readCapacity: false)
-        #expect(disk.failure == message || model.disks.allSatisfy { $0.identity != disk.identity })
+        // Keep the failed mount present during the unrelated connection.
+        let other = volume("Other", at: URL(filePath: "/another-test-volume"))
+        await model.applyVolumes([disk.volume, other], readCapacity: false)
+        #expect(model.disks.contains { $0 === disk })
+        #expect(disk.failure == message)
+        await model.applyVolumes([disk.volume], readCapacity: false)
+        #expect(disk.failure == message)
+
+        // On actual disconnect the old access error no longer applies.
+        await model.applyVolumes([], readCapacity: false)
+        #expect(disk.isRememberedOnly)
+        #expect(disk.failure == nil)
     }
 
     /// Setting a filter has to have narrowed the list by the time `runQuery`
@@ -431,5 +435,42 @@ struct AppModelTests {
         let inventory = try #require(disk.inventory)
         #expect(model.results.nodes.count == 1)
         #expect(model.results.nodes.map { inventory.name(of: Int($0)) } == ["big.bin"])
+    }
+}
+
+@MainActor
+@Suite("The map a screen is handed", .serialized)
+struct ChildIndexOwnershipTests {
+
+    init() { ModelFixtures.useScratchHome() }
+
+    /// A scan assigns the new inventory and then awaits its new map. For the
+    /// length of that await the disk holds an inventory and a map that do not
+    /// go together, and a screen redrawing in that window reads it — which is
+    /// a read off the end of a column, not a wrong list. It segfaulted the app.
+    @Test("a map that does not account for the disk's index is never handed out")
+    func staleMapsAreRebuilt() async throws {
+        var big = try FixtureTree(name: "ownership-big")
+        defer { big.remove() }
+        for index in 0..<40 { try big.file("a/file-\(index).bin", bytes: 4_096) }
+
+        var small = try FixtureTree(name: "ownership-small")
+        defer { small.remove() }
+        try small.file("a/one.bin", bytes: 4_096)
+
+        let model = AppModel(settings: .temporary())
+        let disk = ModelFixtures.mountedDisk(at: small.root)
+        model.adopt([disk])
+        await model.scan(disk)
+        let inventory = try #require(disk.inventory)
+
+        // The map from the other, larger tree, put where a mid-scan window
+        // would leave it.
+        let foreign = try ChildIndex(Scan.run(root: big.root).get().inventory)
+        disk.childIndex = foreign
+        let handed = model.childIndex(for: disk)
+
+        #expect(handed.accounts(for: inventory))
+        #expect(disk.childIndex?.accounts(for: inventory) == true, "and it was put back")
     }
 }

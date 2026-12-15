@@ -78,5 +78,5 @@ public struct CapacityReading: Sendable, Equatable, Codable {
         total > 0 ? min(1, max(0, Double(used) / Double(total))) : 0
     }
 
-    public var isLow: Bool { total > 0 && Double(available) / Double(total) < 0.1 }
+    public var isLow: Bool { total > 0 && available >= 0 && Double(available) / Double(total) < 0.1 }
 }

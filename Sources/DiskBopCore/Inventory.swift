@@ -72,6 +72,10 @@ public struct Inventory: Sendable, CustomStringConvertible {
         /// takes its trail of `incompleteSubtree` with it, and the fact that
         /// the walk never finished is not undone by that.
         public static let stoppedEarly = Self(rawValue: 1 << 12)
+        /// For recursive searches. A visible child of a hidden directory
+        /// remains browsable when that folder is explicitly chosen.
+        public static let insideHidden = Self(rawValue: 1 << 13)
+        static let hiddenTree: Self = [.hidden, .insideHidden]
     }
 
     /// Seconds since 2001, the same epoch as `Date.timeIntervalSinceReferenceDate`,
@@ -124,6 +128,9 @@ public struct Inventory: Sendable, CustomStringConvertible {
     public internal(set) var cloneIDs: [UInt64: UInt64] = [:]
 
     public var count: Int { parent.count }
+    /// Includes the chosen root. Removed entries still have node numbers
+    /// until compaction, but they no longer count against the scan limit.
+    public var liveCount: Int { count - removedCount }
     public var isEmpty: Bool { parent.isEmpty }
 
     public struct UnreadableDirectory: Sendable, Equatable {
@@ -134,19 +141,22 @@ public struct Inventory: Sendable, CustomStringConvertible {
 
     /// Which numbering of which tree this is.
     ///
-    /// Node numbers belong to one state of one index, and a `ChildIndex` is
-    /// nothing but node numbers — so a map has to be able to tell that the
-    /// index under it has been replaced. It used to ask "do we have the same
-    /// number of nodes", and two scans of a tree that has not changed have
-    /// exactly that in common while numbering it differently, because batches
-    /// arrive in whatever order the workers finish. The map then answered with
-    /// another folder's children and the refresh tombstoned real files.
+    /// Anything that remembers a node number carries this with it, because the
+    /// entry count cannot tell two states of an index apart: two scans of a
+    /// tree nobody touched share it while numbering differently, since batches
+    /// arrive in whatever order the workers finish.
     ///
-    /// Set when an index is *built* — a scan, a decode, a compaction — and
-    /// deliberately not when one is appended to, because a refresh patches the
-    /// map alongside the appends and that map is still good. Random rather
-    /// than counted so it needs no shared state between processes or threads.
+    /// Set when an index is *built* — a scan, a decode, a compaction — and not
+    /// when one is appended to, because a refresh patches the map alongside
+    /// the appends and that map is still good. Random rather than counted so
+    /// it needs no shared state between processes or threads.
     public let generation: UInt64 = .random(in: 1...UInt64.max)
+
+    /// Unlike node numbering, contents can change even on an in-place refresh
+    /// that neither adds nor removes entries. In-memory derived results bind to
+    /// this value. Never persist it in a snapshot.
+    var eventCursor: EventCursor?
+    public internal(set) var revision: UInt64 = .random(in: 1...UInt64.max)
 
     init(
         storage: InventoryStorage,
@@ -235,8 +245,6 @@ public struct Inventory: Sendable, CustomStringConvertible {
         return url
     }
 
-    public func path(of node: Int) -> String { Self.normalized(url(of: node)) }
-
     /// "Shares its storage with IMG_1234 copy.MOV. Moving one of them to the
     /// Trash frees nothing until both are gone."
     public func sharedStoragePhrase(for node: Int) -> String? {
@@ -256,7 +264,7 @@ public struct Inventory: Sendable, CustomStringConvertible {
     /// Trash frees nothing until the last one goes, and the details panel says
     /// so rather than leaving somebody to wonder why the disk did not change.
     ///
-    /// The count is of the copies in **this** index rather than of every one
+    /// The count is of the copies in this index rather than of every one
     /// on the disk, because that is the number a person can do something
     /// about — and because asking the filesystem for the true count costs
     /// nearly half the scan, measured.
@@ -373,7 +381,8 @@ public struct Inventory: Sendable, CustomStringConvertible {
         let base = Int32(count)
         let nameBase = UInt32(nameBytes.count)
         nameBytes.append(contentsOf: subtree.nameBytes)
-        let inherited = insidePackage ? Flags.insidePackage.rawValue : 0
+        var inherited = insidePackage ? Flags.insidePackage.rawValue : 0
+        if !flags(of: Int(owner)).isDisjoint(with: .hiddenTree) { inherited |= Flags.insideHidden.rawValue }
 
         cloneIDs.merge(subtree.cloneIDs) { _, new in new }
         for node in 1..<subtree.count {
@@ -423,6 +432,7 @@ public struct Inventory: Sendable, CustomStringConvertible {
     /// Drops the tombstones and renumbers what is left.
     public func compacted() -> Self {
         var result = Self.empty(root: root, deviceID: deviceID)
+        result.eventCursor = eventCursor
         result.reserve(count - removedCount)
         var mapping = ContiguousArray<Int32>(repeating: -1, count: count)
 
@@ -485,20 +495,23 @@ public struct Inventory: Sendable, CustomStringConvertible {
     /// clones, snapshots and a shared APFS container all sit outside it.
     public var totalAllocated: Int64 { isEmpty ? 0 : allocatedSize[0] }
     public var totalLogical: Int64 { isEmpty ? 0 : logicalSize[0] }
-    /// Whether everything in scope was actually looked at.
+    /// True when the walk stopped at `maximumEntries` rather than at the end
+    /// of the disk.
     ///
-    /// Two ways it can be false and both matter: a folder that could not be
-    /// read, and a walk that stopped at `maximumEntries`. The second used to
-    /// answer `true` here, because nothing was unreadable — so an index of the
-    /// first five million items of a larger disk presented itself as the whole
-    /// disk. The root carries `incompleteSubtree` in that case, which is the
-    /// same flag an unreadable folder puts on its ancestors, and it is in the
-    /// flags column so it survives being saved and read back.
+    /// Every folder total in an index like this is a floor: the tree ends
+    /// where the walk did, so anything presenting one as an answer must say
+    /// so. The flag is on the root and in the flags column, so it survives
+    /// being saved and read back.
+    public var stoppedEarly: Bool {
+        !isEmpty && flags(of: 0).contains(.stoppedEarly)
+    }
+
+    /// Whether everything in scope was actually looked at: nothing refused,
+    /// and nothing left unvisited because the walk ran out of room.
     public var isCompletelyCovered: Bool {
         guard unreadable.isEmpty else { return false }
         guard !isEmpty else { return true }
-        let root = flags(of: 0)
-        return !root.contains(.stoppedEarly) && !root.contains(.incompleteSubtree)
+        return !stoppedEarly && !flags(of: 0).contains(.incompleteSubtree)
     }
 }
 
@@ -559,3 +572,34 @@ public extension Inventory {
     }
 }
 // swiftlint:enable closure_end_indentation
+
+extension Inventory {
+    /// Reconstruct the path once from the packed component names. Creating
+    /// and re-encoding a URL per ancestor dominates large candidate lists.
+    public func path(of node: Int) -> String {
+        let root = rootPath
+        if node <= 0 { return root }
+        var size = root == "/" ? 0 : root.utf8.count
+        let prefix = size
+        var position = node
+        while position > 0 {
+            size += Int(nameLength[position]) + 1
+            position = Int(parent[position])
+        }
+        return String(unsafeUninitializedCapacity: size) { bytes in
+            if prefix > 0 { _ = bytes.initialize(from: root.utf8) }
+            var end = size
+            var current = node
+            while current > 0 {
+                let start = Int(nameOffset[current])
+                let count = Int(nameLength[current])
+                end -= count
+                _ = bytes[end..<(end + count)].initialize(from: nameBytes[start..<(start + count)])
+                end -= 1
+                bytes[end] = UInt8(ascii: "/")
+                current = Int(parent[current])
+            }
+            return size
+        }
+    }
+}

@@ -19,6 +19,10 @@ struct MediaView: View {
     let inventory: Inventory
 
     @State private var set = MediaSet(items: [])
+    @State private var opened: MediaPage.Key?
+    @State private var filtered: MediaQuery?
+    @State private var libraries: [LibraryCard.Found] = []
+    @State private var sourceRows: [MediaSources.Source] = []
     @State private var results: MediaResults?
     /// Every event in this location, grouped once. A lens narrows these
     /// rather than causing them to be worked out again.
@@ -41,8 +45,11 @@ struct MediaView: View {
             content
         }
         .task(id: setKey) { await reload() }
-        .task(id: queryKey) { apply() }
-        .onDisappear { disk.mediaGatherer?.cancel() }
+        .task(id: query) { await filter() }
+        .task(id: inventory.generation) {
+            guard disk.inventory?.generation == inventory.generation else { return }
+            await model.gatherMedia(for: disk)
+        }
         .sheet(isPresented: $isReadingDates) {
             ReadDatesSheet(
                 model: model, disk: disk, items: set.items, generation: set.generation
@@ -50,18 +57,16 @@ struct MediaView: View {
         }
     }
 
-    /// What makes the location itself different: a different disk, a
-    /// different folder, a new index, new answers from Spotlight.
-    private var setKey: String {
-        "\(disk.identity.rawValue)-\(model.query.scope)-\(disk.filesUpdatedAt?.description ?? "")"
-            + "-\(disk.mediaTable.count)"
-    }
-
-    /// What makes the *view* of it different. Changing a chip must not cost
-    /// what opening the tab costs.
-    private var queryKey: String {
-        "\(query.lens.rawValue)-\(query.sort.rawValue)-\(query.months.count)"
-            + "-\(query.searchText)-\(query.minimumBytes)"
+    /// A new inventory renumbers nodes. A changed media file or a change to
+    /// the viewer’s sources also matters. An unrelated log append does not.
+    private var setKey: MediaPage.Key {
+        MediaPage.Key(
+            generation: inventory.generation,
+            scope: model.query.scope,
+            changed: disk.mediaUpdatedAt,
+            revision: disk.mediaRevision,
+            hidden: model.settings.showsHiddenFiles
+        )
     }
 
     // MARK: - Header
@@ -91,7 +96,8 @@ struct MediaView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 // Offered only where Spotlight has no record, because that is
                 // the only case where opening files buys anything.
-                if set.withRecords == 0, !set.items.isEmpty, !disk.isMap, disk.volume.isMounted {
+                if set.withRecords == 0, !set.items.isEmpty, !disk.isMap, disk.volume.isMounted,
+                   opened == setKey, disk.includes(inventory) {
                     Button("Read dates from the files…") { isReadingDates = true }
                         .buttonStyle(.bopQuiet)
                 }
@@ -135,6 +141,7 @@ struct MediaView: View {
 
     /// "12,400 photos and 640 videos, 184 GiB, in Movies."
     private var summary: String {
+        guard opened == setKey else { return "Finding photos and videos…" }
         guard !set.items.isEmpty else { return "No photos or videos here" }
         var parts: [String] = []
         if set.photoCount > 0 {
@@ -216,9 +223,8 @@ struct MediaView: View {
     @State private var counts: [MediaLens: Int] = [:]
 
     private var sources: some View {
-        let table = MediaSources.of(set, table: disk.mediaTable)
-        return VStack(alignment: .leading, spacing: 4) {
-            ForEach(table.sources) { source in
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(sourceRows) { source in
                 Button {
                     // A row is a lens, where there is one for it. The camera
                     // rows narrow by search instead, which is what a camera
@@ -252,34 +258,20 @@ struct MediaView: View {
         }
         .padding(10)
         .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.surface)
+            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.surface)
         }
-    }
-
-/// A library is one thing to the person who owns it, whichever app owns
-    /// it: Photos, iMovie and Final Cut all keep their originals inside one,
-    /// and what is in there is that app's business.
-    private var libraries: [LibraryCard.Found] {
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        var found: [LibraryCard.Found] = []
-        for child in children.children(of: model.query.scope) {
-            let name = inventory.name(of: Int(child))
-            guard let app = LibraryCard.App(fileName: name) else { continue }
-            found.append(LibraryCard.Found(
-                name: name,
-                size: inventory.allocatedSize[Int(child)],
-                app: app
-            ))
-        }
-        return found
     }
 
     // MARK: - Content
 
     @ViewBuilder
     private var content: some View {
-        if set.items.isEmpty {
+        if opened != setKey || filtered != query {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if set.items.isEmpty {
             empty
+        } else if let results, results.items.isEmpty {
+            EmptyState(title: "No photos or videos match this filter", symbol: "line.3.horizontal.decrease")
         } else if let results {
             MediaGrid(
                 model: model,
@@ -297,62 +289,56 @@ struct MediaView: View {
     }
 
     private var empty: some View {
-        VStack(spacing: 10) {
-            Mascot(size: 72)
-            Text("Nothing here is a photo or a video")
-                .font(.display(16, .semibold))
-                .foregroundStyle(Palette.ink)
-            Text("The Media tab shows photos and videos in the folder you are looking at.")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.inkSoft)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(40)
+        EmptyState(
+            title: "Nothing here is a photo or a video",
+            detail: "The Media tab shows photos and videos in the folder you are looking at."
+        )
     }
 
     // MARK: - Loading
 
-    /// The location changed: everything is worked out again.
     private func reload() async {
-        set = model.mediaSet(for: disk)
-        roll = MediaRoll.of(set)
-        counts = set.counts(in: inventory, twins: model.twinIndex, disk: disk.identity)
-        wholeEvents = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
-        apply()
-
-        // Asking Spotlight happens after the first paint, so the grid is on
-        // screen from the index while macOS is being asked.
-        await model.gatherMedia(for: disk)
-        // And the tables behind "412 of 412 are also on Blue Lacie", which is
-        // the sentence this whole screen exists to be able to say. Built off
-        // the main thread, once, and only because somebody opened this tab.
-        await model.prepareTwins()
-        elsewhere = Dictionary(
-            wholeEvents.compactMap { event in
-                model.elsewhereSentence(for: event, on: disk).map { (event.id, $0) }
-            },
-            uniquingKeysWith: { first, _ in first }
+        let key = setKey
+        let page = await MediaPage.load(
+            key, in: inventory, children: disk.childIndex, table: disk.mediaTable
         )
+        guard !Task.isCancelled, key == setKey else { return }
+        set = page.set
+        roll = page.roll
+        libraries = page.libraries
+        sourceRows = page.sources
+        wholeEvents = page.events
+        counts = [:]
+        elsewhere = [:]
+        filtered = nil
+        opened = key
+        await filter()
+        guard !Task.isCancelled, key == setKey else { return }
+        await model.prepareTwins()
+        guard !Task.isCancelled, key == setKey else { return }
+        let details = await page.details(in: inventory, disk: disk.identity, twins: model.twinIndex)
+        guard !Task.isCancelled, key == setKey else { return }
+        counts = details.counts
+        elsewhere = details.elsewhere
+        if query.lens == .alsoElsewhere { await filter() }
     }
 
-    /// Only the lens, the sort or the months changed: the items are filtered
-    /// and the events they belong to are narrowed, which is a set lookup
-    /// rather than another grouping pass.
-    private func apply() {
-        let run = set.run(
-            query,
+    private func filter() async {
+        guard opened == setKey else { return }
+        let key = setKey
+        let selected = query
+        let output = await MediaPage.filter(
+            selected,
             in: inventory,
-            twins: model.twinIndex,
-            disk: disk.identity
+            set: set,
+            events: wholeEvents,
+            disk: disk.identity,
+            twins: model.twinIndex
         )
-        results = run
-        guard query.isNarrowed else {
-            events = wholeEvents
-            return
-        }
-        let kept = Set(run.items.map(\.node))
-        events = wholeEvents.compactMap { $0.narrowed(to: kept) }
+        guard !Task.isCancelled, setKey == key, selected == query else { return }
+        results = output.results
+        events = output.events
+        filtered = selected
     }
 }
 

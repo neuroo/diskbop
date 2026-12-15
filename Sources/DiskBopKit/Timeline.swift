@@ -46,6 +46,7 @@ struct TimelineStrip: View {
     let model: AppModel
     let disk: Disk
     let days: [Date]
+    let pins: Int
 
     @State private var isPlaying = false
     @State private var player: Task<Void, Never>?
@@ -132,7 +133,7 @@ struct TimelineStrip: View {
     private var pinButton: some View {
         Button("Pin this day") { model.isPinning = true }
             .buttonStyle(.bopQuiet)
-            .disabled(disk.volume.isEncrypted || model.pins(for: disk).count >= HistoryStore.maximumPins)
+            .disabled(disk.volume.isEncrypted || pins >= HistoryStore.maximumPins)
             .help("Keeps today's history, under a name you choose.")
     }
 
@@ -188,6 +189,8 @@ struct PinSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var saving = false
+    @State private var failed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -199,6 +202,10 @@ struct PinSheet: View {
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.inkSoft)
                 .fixedSize(horizontal: false, vertical: true)
+            if failed {
+                Text("Couldn’t save today’s snapshot. Check the disk and try again.")
+                    .foregroundStyle(Palette.warning)
+            }
             TextField("Before…", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: name) { _, new in
@@ -210,9 +217,17 @@ struct PinSheet: View {
                     .buttonStyle(.bopQuiet)
                     .keyboardShortcut(.cancelAction)
                 Button("Pin this day") {
-                    model.pinToday(named: name.isEmpty ? "Pinned" : name, on: disk)
-                    dismiss()
+                    saving = true
+                    Task {
+                        if await model.pinToday(named: name.isEmpty ? "Pinned" : name, on: disk) {
+                            dismiss()
+                        } else {
+                            failed = true
+                        }
+                        saving = false
+                    }
                 }
+                .disabled(saving)
                 .buttonStyle(.bopFilled)
             }
         }

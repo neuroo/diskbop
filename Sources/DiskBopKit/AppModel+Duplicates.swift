@@ -19,87 +19,84 @@ struct DuplicateWork: Equatable {
 @MainActor
 extension AppModel {
 
-    /// What a pass would have to read, said before anybody starts one.
-    ///
-    /// It walks the tree, so it belongs in a `.task` and never in a view's
-    /// body — and it caches nothing back onto the disk, because writing to
-    /// observable state while a body is being evaluated invalidates the view
-    /// that is being built and the window renders forever.
-    func duplicateWork(for disk: Disk) -> DuplicateWork {
+    /// The estimate counts sizes only. Paths and file reads wait for a click.
+    func duplicateWork(for disk: Disk) async -> DuplicateWork {
         guard let inventory = disk.inventory else { return DuplicateWork() }
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        let counted = Duplicates.work(
-            Duplicates.candidates(in: inventory, under: query.scope, children: children)
+        return await Self.estimate(
+            inventory, children: disk.childIndex, scope: query.scope, hidden: settings.showsHiddenFiles
+        )
+    }
+
+    nonisolated private static func estimate(
+        _ inventory: Inventory, children: ChildIndex?, scope: Int32, hidden: Bool
+    ) async -> DuplicateWork {
+        let counted = Duplicates.estimate(
+            in: inventory, under: scope, children: children ?? ChildIndex(inventory), includeHidden: hidden
         )
         return DuplicateWork(files: counted.files, bytes: counted.bytes)
     }
 
-    /// Whether this disk can be asked at all.
-    ///
-    /// A map is a list of somebody else's files and a disconnected disk is not
-    /// here; in both cases there is nothing to read.
     func canFindDuplicates(on disk: Disk) -> Bool {
-        !disk.isMap && disk.volume.isMounted && disk.inventory != nil && disk.accessURL != nil
+        guard let inventory = disk.inventory else { return false }
+        return !disk.isEjecting && !disk.isMap && disk.volume.isMounted && disk.includes(inventory)
     }
 
-    /// Reads the candidates and groups what turns out to be identical.
-    ///
-    /// Off the main thread at background priority: this is the heaviest thing
-    /// the app does, and it must never be the reason a window stops drawing.
     func findDuplicates(on disk: Disk) async {
-        guard canFindDuplicates(on: disk), let inventory = disk.inventory else { return }
-        guard disk.duplicateProgress == nil else { return }
-
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        disk.childIndex = children
-        let candidates = Duplicates.candidates(
-            in: inventory,
-            under: query.scope,
-            children: children
-        )
-        guard !candidates.isEmpty else {
-            disk.duplicates = Duplicates.Report()
-            return
-        }
-
-        // Which of them are placeholders, decided here where the flags are,
-        // so the scan itself never has to know what iCloud is.
-        let cloudOnly = Set(candidates.map(\.node).filter {
-            inventory.flags(of: Int($0)).contains(.dataless)
-        })
-        let stop = ScanToken()
-        duplicateStop = stop
-        disk.duplicateProgress = DuplicateScan.Progress(
-            stage: .sampling,
-            done: 0,
-            total: candidates.count,
-            bytesRead: 0
-        )
+        guard canFindDuplicates(on: disk), selectedDisk === disk, let inventory = disk.inventory,
+              let root = disk.accessURL, disk.duplicateStop == nil else { return }
+        let scope = disk.scopeID
+        let folder = query.scope
+        let hidden = settings.showsHiddenFiles
+        let children = disk.childIndex
+        let stop = diskWork.begin(ScanToken(), on: disk.identity)
+        disk.duplicateStop = stop
+        disk.duplicateProgress = DuplicateScan.Progress(stage: .preparing, done: 0, total: 0, bytesRead: 0)
+        let granted = root.startAccessingSecurityScopedResource()
         defer {
-            disk.duplicateProgress = nil
-            duplicateStop = nil
+            if granted { root.stopAccessingSecurityScopedResource() }
+            if disk.duplicateStop === stop {
+                disk.duplicateProgress = nil
+                disk.duplicateStop = nil
+            }
+            diskWork.end(stop, on: disk.identity)
         }
 
-        let scoped = disk.accessURL?.startAccessingSecurityScopedResource() ?? false
-        let report = await Task.detached(priority: .background) { [weak disk] in
-            DuplicateScan.run(
-                candidates,
-                isCloudOnly: { cloudOnly.contains($0) },
-                isCancelled: { stop.isCancelled },
-                onProgress: { progress in
-                    Task { @MainActor in disk?.duplicateProgress = progress }
-                }
-            )
-        }.value
-        if scoped { disk.accessURL?.stopAccessingSecurityScopedResource() }
+        let report = await withTaskCancellationHandler {
+            await Task.detached(priority: .utility) { [weak disk] in
+                let candidates = Duplicates.candidates(
+                    in: inventory,
+                    under: folder,
+                    children: children ?? ChildIndex(inventory),
+                    includeHidden: hidden,
+                    token: stop
+                )
+                return DuplicateScan.run(
+                    candidates,
+                    isCancelled: { stop.isCancelled },
+                    onProgress: { [weak disk] progress in
+                        Task { @MainActor in
+                            guard let disk, disk.duplicateStop === stop else { return }
+                            disk.duplicateProgress = progress
+                        }
+                    }
+                )
+            }.value
+        } onCancel: { stop.cancel() }
 
+        guard disk.scopeID == scope, disk.duplicateStop === stop, !stop.isCancelled,
+              disk.inventory?.generation == inventory.generation, canFindDuplicates(on: disk) else { return }
         disk.duplicates = report
         disk.duplicatesTakenAt = Date()
+        disk.duplicateScope = folder
+        disk.duplicateIncludesHidden = hidden
         disk.duplicatesOfIndex = inventory.generation
+        disk.duplicatesOutOfDate = disk.inventory?.revision != inventory.revision
     }
 
-    func stopFindingDuplicates() {
-        duplicateStop?.cancel()
+    func stopFindingDuplicates(on disk: Disk) {
+        disk.duplicateStop?.cancel()
+        disk.duplicateStop = nil
+        disk.duplicateProgress = nil
     }
 
     /// Adds every member of a group except one to the review list.
@@ -109,7 +106,12 @@ extension AppModel {
     /// moved by this — the review sheet is still the only thing that moves
     /// anything.
     func chooseOthers(in group: Duplicates.Group, keeping node: Int32, on disk: Disk) {
-        guard let inventory = disk.inventory else { return }
+        guard let inventory = disk.inventory, selectedDisk === disk, disk.allowsFileChanges,
+              !duplicatesAreStale(on: disk), group.nodes.contains(node),
+              group.nodes.allSatisfy({ $0 > 0 && $0 < inventory.count }) else { return }
+        // Never allow "Keep this one" to leave the kept copy selected,
+        // including a containing folder chosen on a different screen.
+        review.protect(inventory.path(of: Int(node)))
         for other in group.nodes where other != node {
             guard !review.contains(node: other, in: inventory) else { continue }
             review.toggle(node: other, in: inventory)
@@ -120,8 +122,9 @@ extension AppModel {
     /// the screen can say it is out of date rather than quietly showing
     /// something that is.
     func duplicatesAreStale(on disk: Disk) -> Bool {
-        guard let report = disk.duplicates, !report.isEmpty else { return false }
+        guard disk.duplicates != nil else { return false }
         guard let inventory = disk.inventory else { return true }
-        return disk.duplicatesOfIndex != inventory.generation
+        return disk.duplicatesOutOfDate || disk.duplicatesOfIndex != inventory.generation
+            || disk.duplicateScope != query.scope || disk.duplicateIncludesHidden != settings.showsHiddenFiles
     }
 }

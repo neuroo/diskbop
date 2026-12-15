@@ -77,7 +77,7 @@ struct TwinsTests {
         // checked, and reading quickly is exactly what somebody does on the
         // screen before they move a file.
         #expect(phrase.contains("not plugged in"))
-        #expect(phrase.contains("Sep 13, 2020"))
+        #expect(phrase.contains(stamp.formatted(date: .abbreviated, time: .omitted)))
 
         // A disk that is here says nothing about being away.
         let bothHere = Twins.Index(tables: [table(left, here), table(right, there)])

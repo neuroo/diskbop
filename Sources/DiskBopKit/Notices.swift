@@ -7,12 +7,24 @@ import Foundation
 import UserNotifications
 import DiskBopCore
 
-/// The one notification DiskBop sends.
-///
-/// Off until asked for, and permission is requested at that moment rather than
-/// at launch — an app that asks to notify you before it has anything to say is
-/// asking on spec. One notice when a disk enters "filling fast", and at most
-/// one per disk per day however often it crosses back and forth.
+/// Delivery is separate from the decision to notify. No file names or
+/// project paths are included in a disk alert shown on the lock screen.
+struct SpaceNotice: Equatable, Sendable {
+    enum Reason: Equatable, Sendable { case lowSpace, fillingFast }
+
+    let reason: Reason
+    let disk: String
+    let identity: VolumeIdentity
+    let body: String
+
+    var title: String {
+        switch reason {
+        case .lowSpace: "\(disk) is low on space"
+        case .fillingFast: "\(disk) is filling fast"
+        }
+    }
+}
+
 enum Notices {
 
     static let quietPeriod: TimeInterval = 86_400
@@ -31,28 +43,15 @@ enum Notices {
     /// Which disk a notification was about, so tapping it opens that disk.
     static let diskKey = "diskbop.disk"
 
-    static func fillingFast(
-        disk name: String,
-        identity: VolumeIdentity,
-        weather: Weather,
-        grower: String?
-    ) {
+    static func post(_ notice: SpaceNotice) {
         let content = UNMutableNotificationContent()
-        content.title = "\(name) is filling fast"
-        var body = weather.roomPhrase
-            .map { "\($0.prefix(1).capitalized + $0.dropFirst()) of room at this week's rate." }
-            ?? "It is running out of room."
-        if let grower { body += " Most of it: \(grower)." }
-        content.body = body
+        content.title = notice.title
+        content.body = notice.body
         content.sound = nil
-        content.userInfo = [diskKey: identity.rawValue]
-
-        let request = UNNotificationRequest(
-            identifier: "filling-fast-\(name)-\(Int(Date().timeIntervalSince1970))",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request)
+        content.userInfo = [diskKey: notice.identity.rawValue]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(
+            identifier: "space-\(notice.identity.rawValue)", content: content, trigger: nil
+        ))
     }
 
     /// Said once, when a folder crosses the line its owner drew. It states the

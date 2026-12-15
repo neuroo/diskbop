@@ -12,7 +12,7 @@ import Foundation
 /// daily record affordable: about 31 bytes a folder, measured at 9.6% of
 /// entries on a real tree — 9 MB for three million entries rather than 170 MB.
 ///
-/// Identity for joining two snapshots is the **triple** of file id, parent's
+/// Identity for joining two snapshots is the triple of file id, parent's
 /// file id and name, never the file id alone: macOS reuses ids, and a reused
 /// id joined blindly reports a folder that was replaced as one that changed.
 public struct DirectorySnapshot: Sendable, Equatable {
@@ -96,7 +96,7 @@ public struct DirectorySnapshot: Sendable, Equatable {
     public var totalAllocated: Int64 { folders.first?.allocatedSize ?? 0 }
 
     public var byKey: [Key: Folder] {
-        Dictionary(folders.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        Dictionary(folders.lazy.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     // MARK: - On disk
@@ -148,15 +148,18 @@ public struct DirectorySnapshot: Sendable, Equatable {
         guard next(UInt64.self) == Self.magic, next(UInt32.self) == 1 else { return nil }
 
         let taken = Date(timeIntervalSinceReferenceDate: next(Double.self))
+        guard taken.timeIntervalSinceReferenceDate.isFinite else { return nil }
         let partial = next(UInt32.self) == 1
         let pathLength = Int(next(UInt32.self))
-        guard cursor + pathLength <= data.count else { return nil }
+        guard cursor + pathLength + 16 <= data.count else { return nil }
         // swiftlint:disable:next optional_data_string_conversion
         let path = String(decoding: data[(data.startIndex + cursor)...].prefix(pathLength), as: UTF8.self)
         cursor += pathLength
 
         let count = Int(next(UInt32.self))
-        guard count >= 0, cursor + count * 38 <= data.count else { return nil }
+        // The encoded folder is 44 bytes. Leave room for the name-length
+        // field and checksum even when an older file contains no folders.
+        guard cursor + count * 44 + 12 <= data.count else { return nil }
         var records: [Record] = []
         records.reserveCapacity(count)
         for _ in 0..<count {
@@ -172,7 +175,7 @@ public struct DirectorySnapshot: Sendable, Equatable {
             ))
         }
         let nameBytes = Int(next(UInt32.self))
-        guard cursor + nameBytes <= data.count else { return nil }
+        guard cursor + nameBytes + 8 == data.count else { return nil }
         let names = Array(data[(data.startIndex + cursor)...].prefix(nameBytes))
 
         guard let folders = Self.folders(from: records, names: names) else { return nil }
@@ -185,7 +188,8 @@ public struct DirectorySnapshot: Sendable, Equatable {
         for record in records {
             let start = Int(record.nameOffset)
             let length = Int(record.nameLength)
-            guard start + length <= names.count else { return nil }
+            guard record.allocatedSize >= 0, record.logicalSize >= 0,
+                  record.descendants >= 0, start + length <= names.count else { return nil }
             folders.append(Folder(
                 fileID: record.fileID,
                 parentFileID: record.parentFileID,
@@ -205,19 +209,67 @@ public struct DirectorySnapshot: Sendable, Equatable {
 /// there is one answer to "was this file written whole".
 enum Checksum {
     static func of(_ bytes: UnsafeRawBufferPointer) -> UInt64 {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        var offset = 0
-        let words = bytes.count & ~7
-        while offset < words {
-            hash ^= bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
-            hash &*= 0x0000_0100_0000_01b3
-            offset += 8
+        var running = Running()
+        running.update(bytes)
+        return running.finish()
+    }
+
+    /// The same sum, over bytes that arrive a piece at a time.
+    ///
+    /// Byte for byte the same answer as `of`, which is the whole point: it
+    /// lets a file be written straight to disk instead of being built in
+    /// memory first, without making every index already on disk unreadable.
+    /// The eight-byte grouping runs across the whole stream, so a piece that
+    /// does not end on a boundary leaves its tail in `carry` for the next one.
+    struct Running {
+        private var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        private var carry: UInt64 = 0
+        private var carried = 0
+
+        mutating func update(_ bytes: UnsafeRawBufferPointer) {
+            var offset = 0
+            if carried > 0 {
+                while carried < 8, offset < bytes.count {
+                    carry |= UInt64(bytes[offset]) << (8 * carried)
+                    carried += 1
+                    offset += 1
+                }
+                guard carried == 8 else { return }
+                mix(carry)
+                carry = 0
+                carried = 0
+            }
+            let words = (bytes.count - offset) & ~7
+            let end = offset + words
+            while offset < end {
+                mix(bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                offset += 8
+            }
+            while offset < bytes.count {
+                carry |= UInt64(bytes[offset]) << (8 * carried)
+                carried += 1
+                offset += 1
+            }
         }
-        while offset < bytes.count {
-            hash ^= UInt64(bytes[offset])
-            hash &*= 0x0000_0100_0000_01b3
-            offset += 1
+
+        mutating func update(_ data: Data) {
+            data.withUnsafeBytes { update($0) }
         }
-        return hash
+
+        /// The bytes that never made a whole word go through one at a time,
+        /// which is what `of` does with the tail of a buffer.
+        func finish() -> UInt64 {
+            var hash = self.hash
+            for index in 0..<carried {
+                hash ^= UInt64(UInt8(truncatingIfNeeded: carry >> (8 * index)))
+                hash &*= 0x0000_0100_0000_01b3
+            }
+            return hash
+        }
+
+        private mutating func mix(_ word: UInt64) {
+            hash ^= word
+            hash &*= 0x0000_0100_0000_01b3
+        }
     }
 }

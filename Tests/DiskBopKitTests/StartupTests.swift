@@ -40,7 +40,7 @@ struct StartupTests {
 
     /// A million entries in the shape of a real tree, built here because the
     /// scanner's own fixtures live in the other test target.
-    static func tree(entries: Int) -> Inventory {
+    static func tree(entries: Int, root: URL = URL(filePath: "/startup"), deviceID: Int32 = 1) -> Inventory {
         let storage = InventoryStorage()
         storage.reserve(entries + 1)
         storage.appendRoot(name: "Startup")
@@ -91,7 +91,7 @@ struct StartupTests {
                 directories: false
             )
         }
-        return storage.finish(root: URL(filePath: "/startup"), deviceID: 1)
+        return storage.finish(root: root, deviceID: deviceID)
     }
 
     /// A week of changes on a busy disk. The ring holds up to two million
@@ -138,26 +138,33 @@ struct StartupTests {
         }
     }
 
-    @Test("the whole of what a launch does before the window is useful",
+    @Test("restoring the saved index before reading a week of changes",
           .enabled(if: Self.isEnabled))
     func launchSequence() async throws {
         // One disk with a real index, a week of changes and a month of
         // capacity readings — the state a watched disk is in every morning.
         let inventory = Self.tree(entries: 1_000_000)
-        let identity = VolumeIdentity(uuid: "startup-fixture")
+        ModelFixtures.useScratchHome()
+        let disk = ModelFixtures.mountedDisk(at: inventory.root, name: "startup-\(UUID())")
+        let identity = disk.identity
+        let model = AppModel(settings: .temporary())
+        model.settings.keepsHistory = true
+        ModelFixtures.showing(disk, in: model)
+        defer { model.stop() }
 
         let indexFile = try #require(AppSupport.indexFile(for: identity.rawValue))
         let wrote = milliseconds { try? InventorySnapshot.write(inventory, to: indexFile) }
         defer { try? FileManager.default.removeItem(at: indexFile) }
 
         var capacity = CapacityLog()
-        for hour in 0..<(30 * 24) {
+        for hour in (0..<(30 * 24)).reversed() {
             _ = capacity.append(CapacityPoint(
                 readAt: Date().addingTimeInterval(-Double(hour) * 3_600),
                 available: 100_000_000_000,
                 total: 500_000_000_000
             ))
         }
+        #expect(capacity.points.count == 720)
         HistoryStore.save(capacity, for: identity)
         HistoryStore.save(changeLog(200_000), for: identity)
         defer { HistoryStore.forget(identity) }
@@ -172,8 +179,18 @@ struct StartupTests {
         }
         let decode = milliseconds { _ = try? InventorySnapshot.decoded(bytes) }
         let loadIndex = await milliseconds { _ = await ScanService.loadIndex(from: indexFile) }
-        let loadCapacity = milliseconds { _ = HistoryStore.loadCapacityLog(for: identity) }
-        let loadChanges = milliseconds { _ = HistoryStore.loadChangeLog(for: identity) }
+        let startup = await milliseconds {
+            async let indexes: Void = model.restoreIndexes()
+            await model.restoreHistory()
+            await indexes
+        }
+        #expect(disk.inventory?.count == inventory.count)
+        #expect(disk.childIndex != nil)
+        #expect(disk.capacityLog.points.count == 720)
+        #expect(!model.results.nodes.isEmpty)
+        #expect(!disk.hasLoadedChanges)
+        let loadChanges = await milliseconds { await model.loadChangesIfNeeded(on: disk) }
+        #expect(disk.changeLog.records.count == 200_000)
 
         print("\n  a million-entry index")
         let megabytes = String(format: "%.1f MB", Double(bytes.count) / 1_048_576)
@@ -181,9 +198,8 @@ struct StartupTests {
         report("decoding it", decode)
         report("written", wrote)
         report("read back", loadIndex)
-        report("a month of capacity readings", loadCapacity)
-        report("a week of changes", loadChanges, "← on the main actor")
-        report("= before the window is useful", loadIndex + loadCapacity + loadChanges)
+        report("restored and browsable", startup, "index + map + directory snapshot + 720 readings")
+        report("a week of changes", loadChanges, "on demand, off the main actor")
     }
 }
 

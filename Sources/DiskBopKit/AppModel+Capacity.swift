@@ -14,124 +14,58 @@ import DiskBopCore
 extension AppModel {
 
     func refreshCapacities(includingExternal: Bool) async {
-        for disk in disks where disk.isWatching || includingExternal {
-            guard disk.volume.isMounted else { continue }
-            if !includingExternal, disk.volume.connection != .internalDisk { continue }
-            await refreshCapacity(of: disk)
+        let targets = disks.filter {
+            $0.volume.isMounted && !$0.isMap
+                && (includingExternal || ($0.isWatching && $0.volume.connection == .internalDisk))
+        }
+        await refreshCapacities(of: targets)
+    }
+
+    /// A slow external volume must not delay readings for other disks.
+    func refreshCapacities(of targets: [Disk]) async {
+        await withTaskGroup(of: Void.self) { group in
+            for disk in targets {
+                group.addTask { await self.refreshCapacity(of: disk) }
+            }
         }
     }
 
     func refreshCapacity(of disk: Disk) async {
-        guard let url = disk.volume.url else { return }
-        guard let reading = await ScanService.readCapacity(of: url) else { return }
+        guard !disk.isEjecting, !disk.isMap, !disk.capacityInFlight, !Task.isCancelled,
+              let url = disk.volume.url else { return }
+        disk.capacityInFlight = true
+        let scope = disk.scopeID
+        defer { if disk.scopeID == scope { disk.capacityInFlight = false } }
+        guard let reading = await ScanService.readCapacity(of: url),
+              reading.total > 0, reading.available >= 0,
+              disk.scopeID == scope, disk.volume.url == url,
+              disk.capacity?.readAt ?? .distantPast <= reading.readAt else { return }
         disk.capacity = reading
         record(reading, for: disk)
-        captureSnapshotIfNeeded(for: disk)
-        saveRecords()
-    }
-
-    /// Takes today's directory snapshot if today has not got one.
-    ///
-    /// Called after a scan or a refresh, and on the capacity tick — never on a
-    /// timer of its own. Skipped while file updates are paused, because a
-    /// history of a disk nobody is reading would be a record of nothing.
-    /// Encrypted disks keep theirs in memory and lose it when they lock.
-    func captureSnapshotIfNeeded(for disk: Disk, now: Date = Date()) {
-        guard settings.keepsHistory, disk.inventory != nil, !disk.arePausedFileUpdates else {
-            return
-        }
-        let today = Calendar.current.startOfDay(for: now)
-        if let last = disk.lastSnapshotDay, last >= today { return }
-        guard let inventory = disk.inventory else { return }
-
-        disk.lastSnapshotDay = today
-        let snapshot = DirectorySnapshot(of: inventory, takenAt: now)
-
-        guard !disk.volume.isEncrypted else {
-            // Seven in memory, gone when the disk locks (rule 6).
-            disk.memorySnapshots.append(snapshot)
-            if disk.memorySnapshots.count > 7 { disk.memorySnapshots.removeFirst() }
-            return
-        }
-        let identity = disk.identity
-        Task.detached(priority: .background) { HistoryStore.save(snapshot, for: identity) }
-    }
-
-    /// The days of history a disk has, newest first.
-    ///
-    /// Snapshots held in memory win: that is how an encrypted disk's history
-    /// works, and it is what the rendered screens are fed from.
-    func historyDays(for disk: Disk) -> [Date] {
-        guard disk.memorySnapshots.isEmpty else {
-            return disk.memorySnapshots.map(\.takenAt).sorted(by: >)
-        }
-        guard !disk.volume.isEncrypted else { return [] }
-        return HistoryStore.snapshotDays(for: disk.identity)
-    }
-
-    func snapshot(_ day: Date, for disk: Disk) -> DirectorySnapshot? {
-        if let held = disk.memorySnapshots.first(
-            where: { Calendar.current.isDate($0.takenAt, inSameDayAs: day) }
-        ) {
-            return held
-        }
-        guard !disk.volume.isEncrypted else { return nil }
-        return HistoryStore.loadSnapshot(day, for: disk.identity)
-    }
-
-    /// The days somebody named and asked to keep.
-    func pins(for disk: Disk) -> [HistoryStore.Pin] {
-        guard !disk.volume.isEncrypted else { return [] }
-        return HistoryStore.loadPins(for: disk.identity).sorted { $0.day > $1.day }
-    }
-
-    /// Writes today's snapshot now and keeps it, whatever retention says.
-    ///
-    /// Never for an encrypted disk, whose history lives in memory and goes
-    /// when the disk locks — a pin there would be a promise DiskBop cannot
-    /// keep.
-    func pinToday(named name: String, on disk: Disk, now: Date = Date()) {
-        guard !disk.volume.isEncrypted, let inventory = disk.inventory else { return }
-        var pins = HistoryStore.loadPins(for: disk.identity)
-        guard pins.count < HistoryStore.maximumPins else { return }
-        let day = Calendar.current.startOfDay(for: now)
-        let snapshot = DirectorySnapshot(of: inventory, takenAt: now)
-        HistoryStore.save(snapshot, for: disk.identity)
-        disk.lastSnapshotDay = day
-        pins.removeAll { $0.day == day }
-        pins.append(HistoryStore.Pin(day: day, name: name))
-        HistoryStore.save(pins, for: disk.identity)
-    }
-
-    /// The recap, built from whatever history this disk actually has.
-    func yearInFiles(for disk: Disk) -> YearInFiles.Recap? {
-        let days = historyDays(for: disk)
-        let snapshots = days.compactMap { snapshot($0, for: disk) }
-        return YearInFiles.recap(
-            snapshots: snapshots,
-            changes: disk.changeLog,
-            inventory: disk.inventory
-        )
+        if disk.isWatching { captureSnapshotIfNeeded(for: disk) }
+        if disk.isWatching || disk.bookmark != nil { saveRecords() }
     }
 
     /// Opens a disk on the screen that explains a notice: what changed.
     func openChanges(forDiskWithIdentity identity: VolumeIdentity) {
-        guard disks.contains(where: { $0.identity == identity }) else { return }
+        guard let disk = disks.first(where: { $0.identity == identity && !$0.isMap }) else { return }
         select(.disk(identity))
-        tab = .changes
+        tab = disk.inventory == nil ? .space : .changes
     }
 
     /// What is doing the filling, when one folder is most of it.
     ///
     /// Costs two snapshot loads and a diff, so it is worked out when the
     /// weather line is drawn rather than on every capacity reading.
-    func attribution(for disk: Disk, now: Date = Date()) -> WeatherAttribution.Attribution? {
+    func attribution(for disk: Disk, now: Date = Date()) async -> WeatherAttribution.Attribution? {
         guard disk.weather.band == .filling || disk.weather.band == .fillingFast else {
             return nil
         }
-        let days = historyDays(for: disk).prefix(Int(Weather.windowDays) + 1)
-        let snapshots = days.compactMap { snapshot($0, for: disk) }
-        guard snapshots.count >= 2 else { return nil }
+        guard !disk.isMap, disk.volume.isMounted,
+              !disk.volume.isEncrypted || !disk.memorySnapshots.isEmpty else { return nil }
+        let reader = HistoryReader(disk)
+        let root = disk.inventory?.rootPath
+        let scope = disk.scopeID
 
         // Named only when the disk is not what was authorised: the forecast is
         // about the disk, the attribution is only about what could be seen.
@@ -141,21 +75,36 @@ extension AppModel {
             return access.lastPathComponent
         }()
 
-        return WeatherAttribution.of(snapshots, scopeName: scopeName, now: now)
+        let result = await reader.attribution(root: root, scopeName: scopeName, now: now)
+        return !Task.isCancelled && disk.scopeID == scope ? result : nil
     }
 
-    /// One notice, at most once a day per disk, and only if asked for.
-    func announceFillingFast(_ disk: Disk) {
-        guard settings.notifiesWhenFillingFast else { return }
-        if let last = disk.lastFillingFastNotice,
-           Date().timeIntervalSince(last) < Notices.quietPeriod { return }
-        disk.lastFillingFastNotice = Date()
-        Notices.fillingFast(
-            disk: disk.volume.name,
-            identity: disk.identity,
-            weather: disk.weather,
-            grower: attribution(for: disk)?.name
-        )
+    /// Handle an absolute low reading even if the trend has too few samples
+    /// or the last sample was less than five minutes ago. Prefer that warning
+    /// if both conditions apply and share a single quiet period across them.
+    private func checkSpace(_ reading: CapacityReading, for disk: Disk, justFilling: Bool) {
+        guard disk.isWatching, disk.volume.isMounted, !disk.isMap else { return }
+        let now = reading.readAt
+        let last = max(disk.lastLowSpaceNotice ?? .distantPast, disk.lastFillingFastNotice ?? .distantPast)
+        guard now.timeIntervalSince(last) >= Notices.quietPeriod else { return }
+        let reason: SpaceNotice.Reason
+        let detail: String
+        if reading.isLow, settings.notifiesWhenLow {
+            reason = .lowSpace
+            detail = "Less than 10% remains."
+            disk.lastLowSpaceNotice = now
+        } else if justFilling, settings.notifiesWhenFillingFast {
+            reason = .fillingFast
+            detail = disk.weather.roomPhrase.map { "At this week’s rate, \($0) of room remains." }
+                ?? "Available space is shrinking quickly."
+            disk.lastFillingFastNotice = now
+        } else {
+            return
+        }
+        let free = "\(ByteText.short(reading.available)) free of \(ByteText.short(reading.total))."
+        postSpaceNotice(SpaceNotice(
+            reason: reason, disk: disk.volume.name, identity: disk.identity, body: "\(free) \(detail)"
+        ))
     }
 
     /// Files one reading into the disk's log and re-reads the weather from it.
@@ -163,20 +112,20 @@ extension AppModel {
     /// No timer of its own: this runs only when a reading was taken anyway.
     /// Nothing is written for an encrypted disk.
     func record(_ reading: CapacityReading, for disk: Disk) {
-        let changed = disk.capacityLog.append(CapacityPoint(reading))
-        guard changed else { return }
+        guard !disk.isMap, !disk.volume.isTemporaryImage,
+              reading.total > 0, reading.available >= 0 else { return }
+        guard disk.capacityLog.append(CapacityPoint(reading)) else {
+            checkSpace(reading, for: disk, justFilling: false)
+            return
+        }
         let forecast = Weather.forecast(
             from: disk.capacityLog, now: reading.readAt, isLow: reading.isLow
         )
         let before = disk.weather.band
         let shown = disk.weatherTracker.update(forecast)
-        if !disk.volume.isEncrypted, settings.keepsHistory {
-            let log = disk.capacityLog
-            let identity = disk.identity
-            Task.detached(priority: .utility) { HistoryStore.save(log, for: identity) }
+        if disk.isWatching, !disk.volume.isEncrypted, settings.keepsHistory {
+            HistoryWriter.save(disk.capacityLog, for: disk.identity)
         }
-        if shown.band == .fillingFast, before != .fillingFast {
-            announceFillingFast(disk)
-        }
+        checkSpace(reading, for: disk, justFilling: shown.band == .fillingFast && before != .fillingFast)
     }
 }

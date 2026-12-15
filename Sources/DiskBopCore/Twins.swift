@@ -7,7 +7,7 @@ import Foundation
 
 /// Files that look like the same file, somewhere else.
 ///
-/// **A twin is a metadata match and nothing more**: the same name, the same
+/// A twin is a metadata match and nothing more: the same name, the same
 /// logical size and the same modification second. DiskBop never reads a byte
 /// of a file, so it cannot and does not claim two files are identical — every
 /// place a twin is shown says what was compared. A file that was renamed, or
@@ -49,7 +49,7 @@ public struct Twins: Sendable {
     /// so the two must agree exactly — which means they must be the same code,
     /// not two copies of it. `TwinsTests.oneNodeMatchesTheBulkPass` holds it.
     ///
-    /// **Eight bytes at a time.** A byte at a time is a multiply per byte and
+    /// Eight bytes at a time. A byte at a time is a multiply per byte and
     /// each one waits for the last: 18 million dependent multiplies over a
     /// million names, which was half the whole table. The finish is
     /// splitmix64's, because the low bits pick a slot in that table and the
@@ -347,7 +347,7 @@ public struct Twins: Sendable {
     /// can work it out: "Also in Documents/Old on this disk" is an answer,
     /// and "somewhere on this disk" is a shrug.
     ///
-    /// **A copy on a disk that is not plugged in says so.** `lastSeen` is set
+    /// A copy on a disk that is not plugged in says so. `lastSeen` is set
     /// only for a disk that is away, and the old wording — "last seen 11 Sep"
     /// — left somebody to work out for themselves that DiskBop was describing
     /// a disk it could not see. Read quickly, beside a file about to be moved,
@@ -379,28 +379,20 @@ public struct Twins: Sendable {
 
 /// Fingerprint to node, one slot to a cache line.
 ///
-/// A `[UInt64: Int32]` here was **two thirds of the whole twins table** —
-/// 19.7 ms of 30 on a million entries — and every one of those inserts paid
-/// Swift to hash a value that is already a hash. This is a flat open-addressed
-/// table indexed by the fingerprint's own low bits, sized so that half its
-/// slots stay empty: almost every lookup is one probe, and none of them
-/// hashes.
+/// Open-addressed and indexed by the fingerprint's own low bits, because a
+/// `Dictionary` would pay Swift to hash a value that is already a hash. Half
+/// the slots stay empty, so almost every lookup is one probe.
 ///
-/// Dropping the hashing was only a third of it. **What this actually costs is
-/// memory, not arithmetic** — a million entries land in random slots, and how
-/// wide a slot is decides how much of the table a probe drags through the
-/// caches. Three layouts were measured, and the two that lost are worth
-/// knowing about: a separate key array and value array is two misses a probe
-/// (+6.6 ms), and keeping only the node and checking it against the
-/// fingerprints array is a second random read on every occupied slot
-/// (+4.1 ms). One slot holding both is one miss.
+/// What it costs is memory rather than arithmetic: a million entries land in
+/// random slots, and slot width decides how much of the table a probe drags
+/// through the caches. Fingerprint and node share one slot so that is one
+/// miss; splitting them across two arrays, or holding only the node and
+/// checking it against the fingerprints, are each a second random read.
 ///
-/// **The whole fingerprint is kept.** An earlier version squeezed the node and
-/// half a fingerprint into eight bytes, which was 2 ms faster and meant that
-/// about one table in eighteen thousand would call two files the same file on
-/// a partial match. That is not a trade this app gets to make: the sentence it
-/// produces is "this is also on your other disk", said to somebody deciding
-/// what to delete.
+/// The whole fingerprint is kept rather than a tag of it. Truncating is
+/// faster and would let two files be called the same file on a partial match,
+/// and the sentence this produces is "also on your other disk", said to
+/// somebody deciding what to delete.
 ///
 /// Zero is the empty slot, which costs nothing: a fingerprint of zero already
 /// means "this entry does not have one" everywhere else in this file, and is

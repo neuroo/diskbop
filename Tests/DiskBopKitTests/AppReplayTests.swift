@@ -1,0 +1,99 @@
+//
+//  AppReplayTests.swift
+//  DiskBopKitTests
+//
+
+import Foundation
+import Testing
+import DiskBopFixtures
+import DiskBopCore
+@testable import DiskBopKit
+
+@MainActor
+@Suite("Recover watched changes on reopening", .serialized)
+struct AppReplayTests {
+    private func local(_ tree: FixtureTree, index: Inventory) -> (AppModel, Disk) {
+        ModelFixtures.useScratchHome()
+        let disk = Disk(volume: DiscoveredVolume(
+            identity: VolumeIdentity(uuid: UUID().uuidString),
+            url: URL(filePath: "/"),
+            name: "Test",
+            connection: .internalDisk,
+            mediaKind: .solidState,
+            format: "APFS",
+            isReadOnly: true,
+            isEncrypted: false,
+            isRoot: true
+        ))
+        disk.accessURL = tree.root
+        disk.isWatching = true
+        disk.inventory = index
+        disk.childIndex = ChildIndex(index)
+        let model = AppModel(settings: .temporary())
+        model.settings.keepsHistory = false
+        ModelFixtures.showing(disk, in: model)
+        model.startWatching(disk)
+        return (model, disk)
+    }
+
+    private func wait(for description: String, _ predicate: () -> Bool) async throws {
+        let until = Date().addingTimeInterval(12)
+        while !predicate() && Date() < until {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(predicate(), "Timed out waiting for \(description)")
+    }
+
+    @Test("Clocked out and live changes arrive without a full scan")
+    func resume() async throws {
+        var tree = try FixtureTree(name: "app-reopen")
+        defer { tree.remove() }
+        try tree.file("work/old", bytes: 42)
+        let previous = try Scan.forWatching(root: tree.root).get().inventory
+        try tree.file("work/while-closed", bytes: 512)
+        try await Task.sleep(for: .milliseconds(450))
+        let (model, disk) = local(tree, index: previous)
+        defer { model.stop() }
+        try #require(disk.watcher != nil)
+        model.catchUpWhileAway(disk)
+        try await wait(for: "offline file to appear") { disk.inventory?.count == 4 }
+        #expect(disk.inventory?.generation == previous.generation)
+        #expect(disk.scanSummary == nil)
+        for number in 0..<90 {
+            try tree.file("work/cache/\(number).bin", bytes: 512)
+        }
+        try await wait(for: "live burst to appear") { disk.inventory?.count == 95 }
+        let current = try #require(disk.inventory)
+        let fresh = try Scan.run(root: tree.root).get().inventory
+        #expect(current.logicalSize[0] == fresh.logicalSize[0])
+        #expect(current.allocatedSize[0] == fresh.allocatedSize[0])
+        #expect(current.generation == previous.generation)
+        #expect(disk.childIndex?.accounts(for: current) == true)
+        model.setWatching(false, for: disk)
+        #expect(disk.watcher == nil && disk.replay == nil)
+        #expect(model.pendingChanges[disk.identity] == nil)
+    }
+
+    @Test("An index without a checkpoint is reconciled, paused work cannot restart")
+    func legacy() async throws {
+        var tree = try FixtureTree(name: "app-legacy")
+        defer { tree.remove() }
+        try tree.file("work/old", bytes: 42)
+        let previous = try Scan.run(root: tree.root).get().inventory
+        try tree.file("work/while-closed", bytes: 512)
+        let (model, disk) = local(tree, index: previous)
+        defer { model.stop() }
+        model.catchUpWhileAway(disk)
+        await disk.replay?.value
+        #expect(disk.wantsReconciliation)
+        await model.applyPendingChanges(for: disk.identity)
+        #expect(disk.inventory?.count == 4)
+        #expect(disk.inventory?.generation != previous.generation)
+        model.catchUpWhileAway(disk)
+        let pending = disk.replay
+        model.setFileUpdatesPaused(true, for: disk)
+        await pending?.value
+        #expect(disk.watcher == nil && disk.replay == nil)
+        #expect(!model.hasScheduledWorkForTesting(disk))
+    }
+}

@@ -24,26 +24,20 @@ struct ThumbnailPolicyTests {
     /// whose job is to free space would have filled the disk to show a
     /// picture.
     @Test("⌘Y on a file only in iCloud opens nothing")
-    func quickLookNeverForCloudOnly() {
+    func quickLookNeverForCloudOnly() throws {
         // A real file, because the panel also refuses one that is not there —
         // and a made-up path would make this pass whether the iCloud guard
         // existed or not. It did: the first version of this test was green
         // against the bug it was written for.
         let real = FileManager.default.temporaryDirectory
             .appending(path: "diskbop-quicklook-\(UUID().uuidString).txt")
-        try? Data("hello".utf8).write(to: real)
+        try Data("hello".utf8).write(to: real)
         defer { try? FileManager.default.removeItem(at: real) }
         let path = real.path(percentEncoded: false)
 
-        let panel = QuickLookPanel()
-        panel.toggle(path, isCloudOnly: true)
-        #expect(panel.openCount == 0)
-
-        // And the same file, not in the cloud, is opened — a guard that
-        // refused everything would pass the line above and be useless.
-        panel.toggle(path, isCloudOnly: false)
-        #expect(panel.openCount == 1)
-        panel.close()
+        #expect(QuickLookPanel.previewURL(path, isCloudOnly: true) == nil)
+        #expect(QuickLookPanel.previewURL(path, isCloudOnly: false)?.path(percentEncoded: false) == path)
+        #expect(QuickLookPanel.previewURL(path + ".missing", isCloudOnly: false) == nil)
     }
 
     @Test("A file only in iCloud is never asked about")

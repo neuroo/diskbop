@@ -11,6 +11,9 @@ public struct RefreshOutcome: Sendable {
     public var removed = 0
     public var changed = 0
     public var directoriesRead = 0
+    /// The new subtree contributes one change record for the incoming
+    /// directory. A photo in it will not have an individual change record.
+    public var addedSubtree = false
     /// Paths that no longer resolve to anything in the index, usually because
     /// a parent was re-read first and dealt with them.
     public var unresolved = 0
@@ -79,6 +82,7 @@ public enum InventoryRefresh {
     ) -> RefreshOutcome {
         let started = DispatchTime.now()
         guard !inventory.isEmpty else { return RefreshOutcome() }
+        let before = inventory.totalAllocated
 
         // A map that does not account for this index belongs to some other
         // state of it — one kept across a compaction, or across a rescan.
@@ -86,6 +90,7 @@ public enum InventoryRefresh {
         let context = Context(
             inventory: inventory, children: existing, options: options, token: token
         )
+        context.logsChanges = options.recordsChanges
         context.noticedAt = noticedAt
         context.previousCheck = previousCheck ?? noticedAt
         defer { context.reader.release() }
@@ -102,7 +107,9 @@ public enum InventoryRefresh {
             refresh(node, in: &inventory, context: context)
         }
 
+        context.finish(in: &inventory)
         var outcome = context.outcome
+        outcome.allocatedDelta = inventory.totalAllocated - before
         outcome.folderDeltas = namedFolderDeltas(context.folderDeltas, in: inventory)
         // A file that left one folder and arrived in another during the same
         // refresh is one event, not two. Somebody looking for it wants to be
@@ -121,13 +128,19 @@ public enum InventoryRefresh {
         } else {
             children = context.children.wantsRebuild ? nil : context.children
         }
+        if outcome.directoriesRead > 0 || !outcome.isEmpty {
+            inventory.revision = .random(in: 1...UInt64.max)
+        }
         outcome.duration = Double(
             DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
         ) / 1e9
         return outcome
     }
+}
 
-    // MARK: - One directory
+// MARK: - One directory
+
+extension InventoryRefresh {
 
     private static func refresh(_ node: Int32, in inventory: inout Inventory, context: Context) {
         // A shallower dirty directory may already have tombstoned this one.
@@ -135,12 +148,9 @@ public enum InventoryRefresh {
 
         let opened = DirectoryHandle.open(path: inventory.path(of: Int(node)))
         guard case .success(let handle) = opened else {
-            // **Why it failed decides what happened.** This used to treat any
-            // failure as "gone" and tombstone the whole subtree — so a folder
-            // whose permissions were taken away between two refreshes was
-            // reported as thousands of deleted files, which is exactly the
-            // mass deletion the coverage invariant exists to rule out.
-            if case .failure(let error) = opened, !Self.meansGone(error.code) {
+            // Why it failed decides what happened: a folder nobody can read
+            // any more is a hole in the coverage, not a subtree of deletions.
+            if case .failure(let error) = opened, node == 0 || !Self.meansGone(error.code) {
                 inventory.markUnreadable(Int(node), errorCode: error.code)
                 return
             }
@@ -157,10 +167,11 @@ public enum InventoryRefresh {
         let failure = context.reader.fill(
             from: handle, into: &context.buffers, statistics: &context.statistics
         )
-        // Opened but not readable: the same silence, recorded rather than
-        // skipped. Leaving it unmarked kept the old contents *and* let the
-        // index go on claiming it had seen everything.
+        // Opened but not readable: recorded, or the index keeps stale
+        // contents and goes on claiming it saw everything.
         guard failure == 0 else {
+            if failure == ECANCELED { return }
+            if failure == EOVERFLOW { inventory.flags[0] |= Inventory.Flags.stoppedEarly.rawValue }
             inventory.markUnreadable(Int(node), errorCode: failure)
             return
         }
@@ -183,7 +194,11 @@ public enum InventoryRefresh {
             // A name reused for different bytes is a different file, not the
             // same one resized. The identity has to move with it, or a later
             // Trash operation would check the wrong file.
-            if entry.fileID != inventory.fileID[Int(child)] {
+            let previous = inventory.flags(of: Int(child))
+            let incoming = Inventory.Flags(rawValue: entry.flags)
+            let rebuild = previous.contains(.directory) != incoming.contains(.directory)
+                || (previous.contains(.directory) && previous.contains(.hidden) != incoming.contains(.hidden))
+            if entry.fileID != inventory.fileID[Int(child)] || rebuild {
                 context.outcome.removed += remove(subtreeAt: Int(child), in: &inventory, context: context)
                 arrived[childName] = entry
                 continue
@@ -194,7 +209,21 @@ public enum InventoryRefresh {
             }
         }
 
+        addArrivals(arrived, under: node, in: &inventory, context: context)
+    }
+
+    private static func addArrivals(
+        _ arrived: [String: ScannedEntry],
+        under node: Int32,
+        in inventory: inout Inventory,
+        context: Context
+    ) {
         for (childName, entry) in arrived {
+            if context.reader.token.isCancelled { break }
+            guard inventory.liveCount < context.options.maximumEntries else {
+                inventory.flags[0] |= Inventory.Flags.stoppedEarly.rawValue
+                break
+            }
             add(entry, named: childName, under: node, in: &inventory, context: context)
         }
     }
@@ -231,8 +260,8 @@ public enum InventoryRefresh {
         // it reports the file's real size — so without this the duplicate is
         // promoted to full size, on every refresh, whether or not anything
         // changed.
-        let carried = inventory.flags[child]
-            & (Inventory.Flags.insidePackage.rawValue | Inventory.Flags.duplicateLink.rawValue)
+        let keep: Inventory.Flags = [.insidePackage, .insideHidden, .duplicateLink]
+        let carried = inventory.flags[child] & keep.rawValue
         let isDuplicate = carried & Inventory.Flags.duplicateLink.rawValue != 0
         let allocated = isDuplicate ? 0 : entry.allocatedSize
         let flags = entry.flags | carried
@@ -249,11 +278,8 @@ public enum InventoryRefresh {
             return false
         }
 
-        // This name is the one carrying the storage for those bytes, so any
-        // other name for them that turns up in this same refresh is a
-        // duplicate.
-        if !isDuplicate, flags & Inventory.Flags.hardLinked.rawValue != 0 {
-            _ = context.storageIsClaimed(for: entry.fileID, in: inventory)
+        if (flags | inventory.flags[child]) & Inventory.Flags.hardLinked.rawValue != 0 {
+            context.links.observe(entry)
         }
 
         inventory.allocatedSize[child] = allocated
@@ -273,7 +299,6 @@ public enum InventoryRefresh {
             in: &inventory,
             context: context
         )
-        context.outcome.allocatedDelta += allocatedDelta
         return true
     }
 
@@ -286,17 +311,11 @@ public enum InventoryRefresh {
     ) {
         let owner = inventory.flags(of: Int(node))
         let insidePackage = owner.contains(.insidePackage) || owner.contains(.package)
-        var entry = entry
         var flags = Inventory.Flags(rawValue: entry.flags)
         if insidePackage { flags.insert(.insidePackage) }
+        if !owner.isDisjoint(with: .hiddenTree) { flags.insert(.insideHidden) }
 
-        // A hard link arriving during a refresh gets the same treatment a full
-        // scan gives it: the first name carries the storage, the rest carry
-        // their own size and none of the allocation.
-        if flags.contains(.hardLinked), context.storageIsClaimed(for: entry.fileID, in: inventory) {
-            flags.insert(.duplicateLink)
-            entry.allocatedSize = 0
-        }
+        if flags.contains(.hardLinked) { context.links.observe(entry) }
 
         let index = inventory.appendNode(name: childName, parent: node, entry: entry, flags: flags)
         context.children.add(Int32(index), to: node)
@@ -315,7 +334,6 @@ public enum InventoryRefresh {
                 in: &inventory,
                 context: context
             )
-            context.outcome.allocatedDelta += entry.allocatedSize
             return
         }
 
@@ -337,11 +355,18 @@ public enum InventoryRefresh {
         in inventory: inout Inventory,
         context: Context
     ) {
-        let scanned = Scan.run(root: inventory.url(of: index), options: context.options)
-        guard case .success(let subtree) = scanned else {
+        var options = context.options
+        options.maximumEntries -= inventory.liveCount - 1
+        let token = ScanToken(following: context.reader.token)
+        let scanned = Scan.run(root: inventory.url(of: index), options: options, token: token)
+        guard case .success(let subtree) = scanned, subtree.isUsable else {
+            if case .failure(let failure) = scanned {
+                inventory.markUnreadable(index, errorCode: failure.errorCode)
+            }
             carry(Delta(descendants: 1), from: Int(node), in: &inventory, context: context)
             return
         }
+        if subtree.reachedEntryLimit { inventory.flags[0] |= Inventory.Flags.stoppedEarly.rawValue }
         let firstGrafted = inventory.count
         let added = inventory.graft(
             subtree.inventory, under: Int32(index), insidePackage: insidePackage
@@ -351,6 +376,10 @@ public enum InventoryRefresh {
         // the order a rebuilt map would have put them in.
         for grafted in firstGrafted..<inventory.count {
             context.children.add(Int32(grafted), to: inventory.parent[grafted])
+            let flags = inventory.flags(of: grafted)
+            if flags.contains(.hardLinked), !flags.contains(.duplicateLink) {
+                context.links.observe(grafted, in: inventory)
+            }
         }
         // Its unreadable folders travel with it, or the index would claim
         // complete coverage of a subtree it could not fully read.
@@ -361,7 +390,7 @@ public enum InventoryRefresh {
         inventory.modified[index] = subtree.inventory.isEmpty
             ? Inventory.unknownDate : subtree.inventory.modified[0]
         context.outcome.added += added
-        context.outcome.allocatedDelta += subtree.inventory.totalAllocated
+        context.outcome.addedSubtree = context.outcome.addedSubtree || added > 0
         carry(
             Delta(
                 logical: subtree.inventory.totalLogical,
@@ -376,7 +405,7 @@ public enum InventoryRefresh {
     }
 
     /// Marks a subtree gone and takes what it held off every folder above it.
-    private static func remove(
+    static func remove(
         subtreeAt node: Int,
         in inventory: inout Inventory,
         context: Context
@@ -385,10 +414,6 @@ public enum InventoryRefresh {
         var gone = 0
         var logical: Int64 = 0
         var allocated: Int64 = 0
-        // Names that were carrying the storage for bytes something else still
-        // points at. Collected here and settled after the walk, because the
-        // heir may be inside this same subtree and therefore about to go too.
-        var orphanedBytes: [(fileID: UInt64, allocated: Int64)] = []
         while let current = stack.popLast() {
             let index = Int(current)
             let flags = inventory.flags(of: index)
@@ -396,10 +421,11 @@ public enum InventoryRefresh {
             if !inventory.isDirectory(index) {
                 logical += inventory.logicalSize[index]
                 allocated += inventory.allocatedSize[index]
-                if flags.contains(.hardLinked), !flags.contains(.duplicateLink),
-                   inventory.allocatedSize[index] > 0 {
-                    orphanedBytes.append((inventory.fileID[index], inventory.allocatedSize[index]))
+                if flags.contains(.hardLinked), !flags.contains(.duplicateLink) {
+                    context.links.orphan(index, in: inventory)
                 }
+            } else if flags.contains(.unreadable) {
+                context.removedHole = true
             }
             context.note(.removed, at: index, in: inventory)
             inventory.logicalSize[index] = 0
@@ -414,37 +440,10 @@ public enum InventoryRefresh {
             in: &inventory,
             context: context
         )
-        for orphan in orphanedBytes {
-            adopt(orphan.allocated, of: orphan.fileID, in: &inventory, context: context)
-        }
         return gone
     }
 
-    /// Hands a hard link's storage to a surviving name for it.
-    ///
-    /// One name carries the bytes and the rest carry zero, which keeps folder
-    /// totals truthful — right up until the carrier is the one that goes. Then
-    /// the bytes are still on the disk and nothing in the index is counting
-    /// them, and the disk reads as smaller than it is until the next full
-    /// scan. The surviving name becomes the carrier.
-    private static func adopt(
-        _ bytes: Int64,
-        of fileID: UInt64,
-        in inventory: inout Inventory,
-        context: Context
-    ) {
-        guard let heir = context.survivingName(for: fileID, in: inventory) else { return }
-        inventory.allocatedSize[heir] = bytes
-        inventory.flags[heir] &= ~Inventory.Flags.duplicateLink.rawValue
-        carry(
-            Delta(allocated: bytes),
-            from: Int(inventory.parent[heir]),
-            in: &inventory,
-            context: context
-        )
-    }
-
-    private struct Delta {
+    struct Delta {
         var logical: Int64 = 0
         var allocated: Int64 = 0
         /// A folder's stated age is the newest thing inside it, so a newer
@@ -480,7 +479,7 @@ extension InventoryRefresh {
     /// full scan. That direction is deliberate: a folder that reads newer than
     /// it is stays out of an "older than" filter, where the opposite mistake
     /// would put it in front of someone as a candidate for removal.
-    private static func carry(
+    static func carry(
         _ delta: Delta,
         from parent: Int,
         in inventory: inout Inventory,

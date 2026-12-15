@@ -17,8 +17,11 @@ swift Scripts/make-icons.swift                # regenerate App/ assets from img/
 swift test --filter AgentLoopTests               # the agent's loop, driven in process
 DISKBOP_SCREENSHOTS=img/screenshots swift test --filter ScreenshotTests
 DISKBOP_BENCHMARK=1 swift test -c release --filter Throughput    # every budget
+DISKBOP_BENCHMARK=1 swift test -c release --filter BrowsingTests # what a click costs
+Scripts/verify-release.sh                     # what a release would publish
 Scripts/measure-idle.sh 60                    # what the running app costs idle
 Scripts/measure-idle.sh 60 DiskBopAgent      # and what the background agent costs
+DISKBOP_BENCHMARK=1 swift test -c release --filter FootprintTests  # what a scan holds
 ```
 
 Two suites are opt-in because of what they do to the machine:
@@ -142,7 +145,10 @@ specs promise is a `measure(_:budget:)` call, and a run prints ✓ or ✗ beside
 each one, so nobody has to hold a spec open to know whether the app still keeps
 its word. It does not fail the test: these run on whatever machine is free
 under whatever load, and a benchmark that goes red on a busy laptop is one
-people learn to ignore.
+people learn to ignore. Every benchmark that carries budgets prints the load
+average first, and says so when it is high enough that a ✗ proves nothing —
+the twins table is 16 ms at a load of 3 and 20.5 at a load of 5, almost all of
+it in allocating its 32 MB against whatever the page cache has left.
 
 **Three figures were ✗ and are not any more.** They are worth reading together,
 because each was slow for a different reason and only one of them was the
@@ -168,6 +174,32 @@ reason anybody would have guessed:
   offset of every name. A Boyer–Moore–Horspool skip table made the common case
   one comparison a name instead of fifteen. **Measure before choosing the fix,
   not only after applying it.**
+
+**And a fourth, which was not in any spec because nobody had measured it.**
+The scanner's figures are about reading a disk; nothing measured *a click*.
+When `BrowsingTests` finally did, the query behind opening a folder was
+**0.02 ms** and putting the forty rows it returns on screen was **107**. All of
+it was the view, and **sixty per cent of it was one control**: the tick beside
+each row was `.toggleStyle(.checkbox)`, which is an `NSButton` bridged into
+SwiftUI, rebuilt for every row on every redraw. `TickBox` draws it instead —
+still a `Toggle`, so it is still announced as a checkbox and still works from
+the keyboard — and a screenful of rows went **107 → 45 ms**. The same style is
+used everywhere a tick is repeated down a list: Files, Changes, Duplicates,
+Media and the Space screen.
+
+A custom `ToggleStyle` has to carry the accessibility the built-in one gave
+away for free, and this is exactly where that gets dropped. `TickBox` adds the
+traits, the value and the action itself, and `labelsHidden()` is no help — it
+is an instruction *to* the style, so the style holds the label at zero size
+instead. Every tick that was `Toggle("")` now has a name, which is a thing
+neither style was giving VoiceOver before.
+
+What is left in a `FileRow` is spread across it rather than sitting anywhere:
+taking out the context menu changes nothing measurable, the divider between
+rows nothing, the focus ring nothing. The one piece still worth eight
+milliseconds is the Show in Finder button, and a real button is worth eight
+milliseconds. **`BrowsingTests.rowCost` is still ✗ at about three frames and
+says so** rather than having its budget moved to meet it.
 
 Two of those three replace an obviously-correct implementation with a subtler
 one, so each got a test that holds it against the obvious one over every
@@ -290,6 +322,22 @@ bug, not a style issue.
   because a refresh patches the map alongside the appends and that map is
   still good. If you add something that remembers a node number, remember
   where it came from too.
+- **A `ChildIndex` is a bag of node numbers, and reading one against another
+  index is not a wrong answer — it is a read off the end of a column.** This
+  segfaulted the app while a scan was running, in `InventoryQuery.browse`, with
+  the child-index thread building the replacement on another stack. The window
+  is small and unavoidable in shape: a scan assigns the new inventory and then
+  *awaits* its new map, so in between the disk holds an inventory and a map
+  that do not go together — and a map built from a larger index hands out node
+  numbers a smaller one has no columns for. Three things close it.
+  `ChildIndex.accounts(for:)` is the check `InventoryRefresh` has always made
+  before reading a carried map; it was `internal`, so the app could not make
+  it, and `AppModel.childIndex(for:)` now does. The scan clears the map
+  *before* the await rather than after. And every walk of the map — `browse`,
+  `SpaceTrail.heaviest`, `SpaceTrail.descent` — checks each node against the
+  columns it is about to index, because the cost of being wrong about this
+  once is not a bad list. `StaleMapTests` hands each of them a map from
+  another tree outright.
 - **A patched `ChildIndex` must answer exactly as a freshly built one would**,
   for every node, in the same order. A refresh patches the map as it appends
   rather than rebuilding it, so this is the same discipline the rest of a
@@ -318,6 +366,13 @@ bug, not a style issue.
 - **Coverage is never overstated.** A directory that could not be read is
   recorded with its `errno`, and every ancestor is marked `incompleteSubtree`.
   An interrupted or denied enumeration must never look like mass deletion.
+- **A map is somebody else's file list, and nothing here may touch a file on
+  it.** Trashing, offloading, previewing, Sift and duplicates all refused one
+  already; reading dates out of file headers did not, and the Reel merely hid
+  the button. The reason is sharper than "there is nothing here to open": a
+  map's paths came off another Mac and are perfectly ordinary, so a
+  `/Users/…/Documents/…` in one resolves on this Mac too — to a different
+  person's file. `MapIsReadOnlyTests` holds every one of those refusals.
 - **Packages are one item.** A file inside an app or a photo library is offered
   for review *as* the app or the library. Package detection is by extension in
   both engines, deliberately, so the two can never disagree.
@@ -325,6 +380,20 @@ bug, not a style issue.
   kind, size *and* modification time. File ids are reused, so a cached identity
   alone could authorise moving a different file, and size alone misses a
   document saved over in place.
+- **What the app moved to the Trash itself leaves the index at once, without
+  waiting for a re-read.** A refresh cannot run while a full scan is in flight
+  — racing it would throw one of the two answers away — and a scan of a
+  three-million-entry disk runs for minutes. Everything somebody trashed in
+  that window sat in the list as though nothing had happened, which is the app
+  saying something untrue about a file it moved itself. A change noticed from
+  outside is only a hint about which directory to look at again, and waits its
+  turn; this is not a hint. `InventoryRefresh.forget` takes the paths out
+  directly, through the **same** `remove(subtreeAt:)` a refresh uses, so a
+  folder's total comes down by exactly what left and a hard link's storage is
+  handed to a surviving name. The re-read of the folders still happens
+  afterwards and finds them already gone, because removing something twice
+  does nothing. `ForgetTests` holds it against a rescan, which is the rule
+  every other part of a refresh is held to.
 - **A dirty directory is read even when its parent is dirty too.** Re-reading a
   parent lists that parent's own entries; it learns nothing about what changed
   inside a child directory that already existed. FSEvents names both routinely,
@@ -338,9 +407,15 @@ bug, not a style issue.
   that rule left the scan unable to finish *or* clear `phase`, and the card
   read "Updating files…" until the app was relaunched. A refresh arriving while
   a scan runs now waits for it rather than racing it.
-- **Unplugging a disk lets go of everything.** The scan is cancelled, the
-  watcher stopped, the security-scoped grant handed back, and `accessURL`
-  cleared — the last of those because access is only restored while it is nil,
+- **Unplugging a disk lets go of everything**, which was three things short of
+  true. The scan was cancelled, the watcher stopped and the grant handed back,
+  while a duplicates pass reading gigabytes, a read of dates out of file
+  headers, and a copy off the disk all carried on against a path that no
+  longer existed — so pulling a drive produced a screen of failures rather
+  than "the disk went away". `DiskWork` is the registry `release` asks, and a
+  fourth kind of long job registers there or it has the same bug. The scan is
+  cancelled, the watcher stopped, the security-scoped grant handed back, and
+  `accessURL` cleared — the last of those because access is only restored while it is nil,
   so a stale URL means a disk that comes back at a different mount point never
   works again. Plugging it back in starts watching again; nothing else would.
 - **A folder is never inside itself.** `InventoryDiff.inside` excludes the
@@ -353,9 +428,38 @@ bug, not a style issue.
   the Reel's "also on Blue Lacie" sentence, which asked about every item in an
   event. They are worked out once, when the thing they describe changes, and
   handed to the view. SwiftUI redraws far more often than anyone expects.
+- **Nothing on screen may outlive the index it describes.** The Space screen
+  carries the columns somebody did not touch across a click, which is what
+  makes opening a folder cheap. It must not carry them across a change to the
+  index — and "the index changed" cannot be asked of `Inventory.generation`
+  alone, because a refresh appends and appending deliberately does not move it.
+  This is the same fact as the node-numbers invariant seen from the other side:
+  a generation says *these node numbers still mean what they meant*, not
+  *nothing has happened*.
 - **`contains` and `toggle` must ask the same question.** Both go through
   `reviewableNode`, or a row inside a package adds the package and then draws
   as unchosen.
+
+## Spotlight
+
+**A predicate handed to `NSMetadataQuery` is not checked by the compiler and
+cannot be recovered from at runtime.** It is translated into Spotlight's own
+query language when the query starts, and an operator it cannot express raises
+an `NSException` from inside `startQuery()`. Swift cannot catch one: it goes
+straight past every `do`/`catch`, out through whatever happened to be on the
+stack — a SwiftUI layout pass, in the crash that found this — and into
+`+[NSApplication _crashOnException:]`, which kills the app.
+
+`kMDItemContentTypeTree IN {"public.image", "public.movie"}` is the obvious
+spelling and is one of those operators. It shipped, and it took the app down
+from the Media tab. The media query is an OR of equalities now.
+
+`SpotlightPredicateTests` is the only kind of test that can hold this: it
+builds a real `NSMetadataQuery` over a real temporary folder and starts it.
+A refusal to run is a fine answer — a temporary folder may be outside every
+indexed scope — but raising on the way there is not, and a raise takes the test
+runner down rather than somebody's app. Change the predicate with that test in
+front of you.
 
 ## The two engines
 
@@ -394,16 +498,38 @@ the real figure at 22×. Publish the fair number.
 
 ## The look
 
-**The palette is the avatar.** Every colour in `Palette` was sampled off
-`img/diskbop-avatar-v1.png` — the violet is the character's own leg, the navy
-is the backdrop it stands on, the silvers are its platter, the cyan-to-pink run
-is the iridescence on its rim. `Scripts/sample-avatar.swift` reads them back
-out and prints the declarations; if the avatar is ever redrawn, run it and move
-the values across. A palette that merely *goes with* the mascot drifts away
-from it over time. One that *is* the mascot cannot.
+**The palette is the avatar — and the rooms are not painted in it.** Every
+colour in `Palette` was sampled off `img/diskbop-avatar-v1.png`, and every
+surface in the app was then a wash of the character's own periwinkle at a
+different opacity, on the reasoning that a palette which *is* the mascot cannot
+drift away from it. The reasoning holds. The result did not: a window whose
+sidebar, header, cards, rows, chips and buttons are all one bright violet reads
+as a toy however carefully the violet was sampled, and that is what it was
+called.
 
-Dark mode uses `midnight` — the avatar's own backdrop — as the window ground,
-so the app at night is the world the character was drawn in.
+The mascot still owns the **accent** — the selected row, the primary button,
+the proportion bars — and it owns nothing else. The walls come off the artwork
+too, from its **platter**: `steel` in the light, the backdrop taken most of the
+way to black in the dark. Near neutral, with a trace of the same cast, which is
+what lets the one violet in the room mean something.
+`Scripts/sample-avatar.swift` still reads the source colours back out; if the
+avatar is redrawn, run it and move the values across.
+
+Dark mode is `midnight` — the avatar's own backdrop — darkened rather than used
+neat, so the app at night is that world seen at night rather than a lavender
+screen with the lights off.
+
+**And the mascot appears once.** It was in the sidebar, beside the page title,
+*and* on every disk card as the bop button: four cartoon faces in one window,
+which was most of the rest of it. It is in the sidebar. An empty screen shows
+it at 92 points, which is a signature above the words rather than the message —
+168 made it the loudest thing in the window, and 72 made it a sticker in the
+corner. Checking space is a button that says "Check space".
+
+**Shapes are tight, and a capsule is not a Mac control.** Thirty-odd capsules —
+every button, tab, chip and badge — is the other half of the toy read. Buttons
+and pills are 6 to 8 point rounded rectangles now, cards 9, rows 6 to 7. A
+secondary button is a hairline, not a filled lozenge.
 
 **The mascot is the artwork, never a redrawing of it.** `Mascot` loads the real
 PNG. `Scripts/make-icons.swift` cuts it out of its backdrop by flood-filling in
@@ -413,6 +539,26 @@ just the alpha — the buffer is premultiplied, and zeroing alpha alone leaves
 colour values that get scaled back up when the image is resized, which put a
 bright blue halo around the character.
 
+**A proportion is a supporting signal, not the substrate.** The Space columns
+draw each row's share of its folder, and the first two attempts both put it
+behind the row: first as a bare fill, which made a column a staircase of
+differently-sized blocks and read as ragged highlighting; then as a fill inside
+a full-width track, which fixed the raggedness and made everything worse. A
+screen with three columns and a list is fifteen rows, and fifteen filled blocks
+at arbitrary widths is a field of blobs — with no hierarchy left for the one
+row that is actually selected, because every row is filled. The fill belongs to
+selection, which is the one thing in a column that has to be unmistakable.
+
+It is a three-point rule under each row now, indented to where the name starts.
+Full width it reads as a divider *between* rows rather than as part of one,
+which is the same class of mistake one step smaller. A size is worth showing at
+a glance; it is not worth the whole row.
+
+**And a proportion needs a bounded width.** The focus column was flexible, so
+on a wide window one row's bar ran the width of the pane and stopped reading as
+a proportion at all. Every column is the same fixed width now, the way Finder's
+are.
+
 **The card icons deliberately do not compete with it.** The first attempt
 redrew the avatar's chassis — platter, spindle, read arm — as vector art, and
 it lost: the mascot is a rendered illustration with real material depth, and a
@@ -421,6 +567,80 @@ was imitating. `DriveArtwork` is flat, crisp and iconic instead, and belongs to
 the avatar through its colours rather than its forms. Do not re-litigate this
 without rendering both and looking at them side by side —
 `ScreenshotTests.driveArtwork` exists to make that easy.
+
+## What the app holds
+
+An index is **56.5 bytes an entry on disk**, which is the figure the rest of
+this file quotes. In memory it is more — 60 bytes an entry of data in columns
+that occupy 94 — and what the *process* holds while it has one had never been
+measured at all.
+
+**The first answer was wrong, and how it was wrong is the useful part.**
+`vmmap` showed 1.7 GB of `MALLOC_LARGE (empty)` and that was read as "the
+allocator is hoarding free pages". Empty regions are the allocator's cache and
+mostly reclaimable; the number that says what the system charges a process is
+**`phys_footprint`**, and it had not been looked at. Asked properly — `footprint
+-p`, or `vmmap` at the bottom — the app was at **1.2 GB live with one disk
+open, having peaked at 17.7 GB**. Virtual size, dirty pages and footprint are
+three different numbers and only the last one is the bill.
+
+**What the process is holding, by name.** `heap <pid> --sortBySize` names Swift
+array storage, and the counts settle the question without any guessing: an
+index has exactly one `UInt32` column, two `UInt16` and two `Int64`. At rest,
+with one disk and no scan running, the app held **two of each of those — two
+complete indexes**, about 430 MB of columns for a 2.17M-entry disk. One is
+enough. Where the second comes from is **not yet known**, and three answers
+that sounded right have been measured and are wrong:
+
+- **Not copy-on-write during a refresh.** `InventoryRefresh.apply` appends into
+  the columns, so a second reference should force a full copy. Five refreshes
+  with something else holding the index cost *less* than five with nothing
+  holding it (15.9 MB against 24.8).
+- **Not the tail of a scan.** Taking out the history snapshot, the watcher, the
+  gap report, the index write and the child map each changed the figure by less
+  than the run-to-run noise.
+- **Not the view tree**, though fourteen views take `let inventory: Inventory`
+  and it was the best guess. A rescan with a rendered `FilesView` on the disk
+  cost 7.0 MB against 19.7 with no view at all.
+
+`FootprintTests` and `AppFootprintTests` are the instruments, and the next
+person should start from them rather than from a theory.
+
+**A second thing is fixed, and it was hiding behind a number that looked
+fine.** `heap` on the running app showed **2,415 `ContiguousArray<Int32>`
+holding 157 MB** — the child map's patched rows. A row is a folder's *whole*
+child list, not the tail it gained, so one patch to a folder of twenty thousand
+names copies eighty kilobytes. `ChildIndex.wantsRebuild` counted rows and
+rebuilt above 4,096 of them, and the 352 KB that limit was chosen against was
+measured on a tree of about eighty-six children a folder. A real disk has
+folders with tens of thousands, so the rows reached **four hundred and fifty
+times the budget while the row count said almost nothing had happened**.
+
+It counts node numbers as well now, and rebuilds once the rows hold a quarter
+of the map — with a floor of 65,536, below which a quarter of a megabyte is
+obviously worth carrying. A rebuild is one linear pass of a few milliseconds
+against megabytes held for as long as the app is open. The refresh figures are
+unchanged: 8.4 ms carrying the map against 8.9 ms building it, and patching is
+still 0.03 ms at three million entries.
+
+The columns keep the
+capacity their last doubling gave them: at half a million entries they hold 60
+bytes an entry and occupy 94, 57% more than the data in them, for the life of
+the index. An index read back from a file never has it, because a decode sizes
+each column from the header — so the same disk cost a third less after a
+relaunch than after a scan. Copying each column into an exactly-sized one
+recovers most of it, 94.2 bytes an entry to 80.5 — **and makes the process
+bigger**, 72.0 MB to 77.4, because the buffers it frees go into the allocator's
+cache rather than back to the system. Paying in churn to save in slack is the
+wrong way round. `FootprintTests` is where both figures come from; run it
+before believing anything about this.
+
+```bash
+DISKBOP_BENCHMARK=1 DISKBOP_SCAN_PATH=/System/Library \
+    swift test -c release --filter FootprintTests
+footprint -p $(pgrep -x DiskBop)       # phys_footprint is the bill; virtual and dirty are not
+heap $(pgrep -x DiskBop) --sortBySize  # one UInt32 column per index: count them
+```
 
 ## Idle cost
 
@@ -633,6 +853,187 @@ thing that can give a stopped agent new work. The agent writes nothing directly
 into that folder — its index and its status go into `Indexes/` — so it cannot
 start itself.
 
+## Where the space went
+
+The screen a disk opens on, and the one the app is for. Somebody who opens a
+disk utility is nearly always answering one question — what is taking the room,
+and can any of it go — and the file list answers it a folder at a time, which
+is the right primitive at the wrong granularity: on a real disk the thing worth
+deleting is four or five folders down, and getting there is four or five clicks
+of reading lists where one row is obviously the answer.
+
+**Columns, not a list that replaces itself.** A disk is a path, and a path is
+what a single list cannot show. Browsing loses where you came from the moment
+you arrive, so the way back is a breadcrumb somebody has to read and the way on
+is a list they have to re-read from the top. Here the trail stays on screen,
+going back is looking left, and every column is sorted heaviest first — so
+following the top row rightwards *is* the descent into wherever the space went.
+The columns are `AppModel.trail`, which is the same location every other screen
+shares, so opening a folder here and switching to Changes shows that folder's
+changes.
+
+**One click, one folder — and the version that did more was taken out.** It
+used to keep opening while one child held most of what was above it, so that
+`~/Library`, `Developer`, `Xcode` and `DerivedData` — four folders that are all
+the same fact — arrived together. The argument was that columns make the jump
+legible, because the folders it went through are the ones it left behind. They
+do not. What it reads as from the outside is *"I clicked a folder and it opened
+three"*, which is how it was reported, and a control that does a different
+amount each time is not a clever control. `SpaceTrail.descent` went with it.
+
+**The biggest files below, whatever depth they are at.**
+`SpaceTrail.heaviest` walks *down* through the child map rather than filtering
+the whole index. `InventoryQuery.run` answers the same question by establishing
+that each of a million entries is inside the scope — a walk up to the root per
+entry — which is the right trade when the scope is most of the disk and the
+wrong one here, where this runs on every click and the folder somebody just
+opened is usually a small part of the disk. It keeps a bounded pile and raises
+the bar it collects against every time it trims, so asking it of a whole disk
+is 2.5 ms at a million entries rather than a million-element sort.
+
+**The sentence above that list is the most useful thing on the screen**, and it
+is a fact rather than an opinion: what the listed files come to against
+everything below the folder. Near all of it and a few ticks solve the problem;
+a small share and the folder is thousands of little things that no amount of
+picking through will fix. The share is rounded *down* and never reaches a
+hundred while anything below is unlisted, because saying these are all of it
+when they are not is the app being wrong about somebody's disk. Ticking a row
+puts it in the same review list everything else uses, and the review sheet is
+still the only thing that moves a file.
+
+**A column lists what you can go into; the list beside it lists what you can
+act on.** Both halves listed everything at first, and in a folder of photos
+they were the same list twice, side by side, which is the screen contradicting
+itself. Folders go in the columns because a folder is a way further down;
+files and packages are leaves, and a leaf is only ever something to tick. The
+column says what it is leaving out — "4 files here — see the list" — rather
+than going quiet about it.
+
+**Side by side, and the window opens wide enough for it.** Stacked — columns
+above, the list below — a window of ordinary height left the columns about four
+rows tall, which is not enough of a folder to steer by, and the columns are the
+steering. Both halves get the full height this way and compete for width
+instead, which is the axis a Mac window has to spare. Under
+`SpaceView.sideBySideAt` — two whole columns, the handle and a list wide enough
+to read a filename in — it stacks them again, because a pane too narrow for two
+columns beside the list is worse than a short one and the window goes down to
+900 points. The app's default window is 1280×820 because of this screen.
+
+**One way of drawing a proportion, on both sides.** The big-files rows are
+tracked bars like the column rows rather than a gauge beside the name. Two
+idioms on one screen read as two screens — and a separate gauge costs the width
+the filename needs, which is what let the list move beside the columns at all.
+The same rule decided both stacks: a name truncated to make room for a figure
+has given up the half somebody recognises the file by, so the size goes on the
+name's line and everything else goes under it.
+
+**The screen is rebuilt whenever the index changes, and that key is load
+bearing.** `filesUpdatedAt` as well as `Inventory.generation`, because a
+generation changes when an index is *built* and deliberately not when one is
+appended to — and a refresh, which is how a file that went to the Trash leaves
+the index, appends. Keyed on the generation alone this screen would go on
+showing the row for a file that is now in the Trash, which is a bug this app
+has had once already. `SpaceBoard` is one value with one key rather than four
+`@State` properties, because the columns, the pass that found the big things
+below and the rows made from it are only ever right together;
+`SpaceViewTests.trashedFilesLeave` builds it the way the screen does and fails
+when the key loses that half.
+
+**Carrying the columns across a click was built, measured, and taken out
+again.** The idea was sound and the numbers were not: a click was 63 ms with
+the columns somebody did not touch handed back as the values they already had,
+and 64 ms with the comparison forced to fail. `.equatable()` skips a body, and
+what this screen costs is not bodies — it is that adding a column resizes the
+strip, every column relaid out, every visible row drawn again. Rebuilding all
+the columns from scratch costs **0.12 ms at three million entries**, so what
+the machinery bought was nothing, against a correctness hazard sharp enough to
+need a two-part key and a test of its own to hold. It is gone.
+
+This is the third time in this codebase: **measure before choosing the fix, not
+only after applying it.** The two before it were the drawer search, where the
+answer was a skip table rather than bound columns, and the twins table, where
+it was slot width rather than hashing.
+
+**What a click on this screen costs is what it draws.** Around 34 ms opening a
+folder from the root, 50 going back out, 63 with three columns standing — it
+grows with the number of rows on screen and plateaus once the strip starts
+scrolling. Side by side draws roughly twice what stacked did, which is the
+trade that was wanted: four rows of a folder is not enough to steer by.
+`BrowsingTests.columnCost` measures both a descent and an out-and-back, and
+both are over the two-frame budget and say so.
+
+## The map
+
+**A treemap, after all.** This was in *Also not built* for a long time, and the
+reason given — the browser answers the same question by walking down — is half
+right and was stated as though it were all of it. For *deciding what to do with
+a file* it is true: you need a name, a size and a tick box, and the columns
+give you those. It is not true for the other half of the job, which is taking a
+disk in at a glance and seeing that one branch is most of it. A list of twelve
+rows sorted by size says the same thing and does not say it in one look. It is
+also the only screen in the app that reads at thumbnail size, which is a
+separate and honest reason to have one.
+
+Squarified, after Bruls, Huizing and van Wijk: rows are laid along the shorter
+side and tiles kept as near square as they can be, because a tile ten times
+wider than it is tall cannot be compared with its neighbours by eye and cannot
+be clicked. `TreemapTests` holds the only claim the picture makes — **area is
+size** — against every tile, and separately requires that the tiles cover the
+frame exactly and never overlap.
+
+**A folder is opened up only while there is room to see inside it.** Without
+that, a three-million-file disk is three million rectangles, almost all of them
+under a pixel: minutes of layout to draw a picture identical to the one that
+stops where the eye does. A folder with no room is drawn whole, which is the
+honest drawing of "there is more here than this can show".
+
+**Depth is tone, not hue.** The version everybody draws gives each branch its
+own colour, which says nothing true — the colours are arbitrary, so the eye
+spends its time deciding whether two greens mean anything. One hue, lighter as
+it goes down, encodes the only thing actually being encoded.
+
+**One `Canvas`, not a view per tile** — thousands of SwiftUI views is a second
+of layout to draw what is one pass of fills and strokes. And the `Canvas` needs
+an explicit identity: it takes a closure, which SwiftUI cannot compare, so a
+new set of tiles is not visibly a new view and the old picture stays. That is
+how this first rendered an empty pane over a full index, and
+`ScreenshotTests.mapScreen` is what caught it.
+
+## What an app leaves behind
+
+Moving an app to the Trash moves the bundle. Its preferences, caches, saved
+state, containers and whatever it wrote into Application Support stay, and on a
+Mac that has had a few hundred apps through it that is real space and a
+genuinely tedious thing to find by hand. It is the one job every Mac cleaner is
+bought for that DiskBop could not do.
+
+**Matched on the bundle identifier, never on resemblance.** A folder called
+`Photos` in Application Support belongs to whoever wrote it, and guessing from
+an app called Photos is how an uninstaller takes somebody's library.
+`AppLeftoverTests.neverMatchesByResemblance` is the test that matters: an app
+called `com.example.Thing` must not match `com.example.ThingExtra`,
+`com.example.Thing.Helper`, `com.example.Thingy` or `AB12.com.other.Thing`. The
+two places macOS names a folder after the app rather than after its identifier
+take a name, and take it as an exact match or not at all.
+
+**Caches are the app's business; a container may be somebody's work.**
+`Kind.mayHoldPersonalData` is the difference between this and a cleaner:
+preferences, caches, saved windows, logs and launch agents are ticked to begin
+with, and Application Support, containers and group containers are labelled and
+left for the person to choose.
+
+**Reading `Info.plist` is a fourth exception to "never file contents", and it
+is a deliberate one.** There is no other way to learn an identifier, matching
+on a name instead is the failure above, it is the app's own manifest rather
+than anybody's data, and it happens only when somebody has asked this question
+about this app — never during a scan.
+
+Nothing here deletes. Ticked items join the same review list as everything
+chosen from a file list, and go to the Trash through the same sheet after the
+same identity re-check. They carry `node: -1`, because they were found by
+looking rather than by browsing and a node number they do not have would be a
+node number belonging to something else.
+
 ## Two modes, one set of controls
 
 With no filter set, a folder is **browsed**: `InventoryQuery.browse` lists what
@@ -725,14 +1126,13 @@ Say so rather than implying otherwise:
 - **Comparing packages.** A burst is shots within three seconds
   on one camera, and "same shot, other sizes" is a match on names. Neither is a
   claim about what is in the picture, and both say so on screen.
-- **A treemap.** The browser answers the same question by walking down.
 - **Undo.** Items go to the Trash, which is the undo, and the app says so.
 - **Network volumes.** They are discovered and can be scanned, but nothing about
   their performance is promised and they are not watched.
 - **A durable event cursor**, as above.
-- **Signing, notarisation and release.** `Scripts/build-app.sh` with a real
-  identity turns on the sandbox entitlements and the hardened runtime; nothing
-  has been shipped.
+- **A shipped release.** The pipeline exists and is exercised — see
+  *Releasing* — but nothing has gone out, so nothing about how it behaves in
+  the wild is known.
 
 ## State on disk
 
@@ -824,12 +1224,35 @@ README a machine can check.
 - Workflows are least-privilege (`contents: read`) and check out with
   `persist-credentials: false`.
 
+## Releasing
+
+Versions are dates: `2026.09.12`, with a fourth component for a second release
+the same day. `CFBundleVersion` is the zero-padded `YYYYMMDDNN`.
+
+```bash
+Scripts/bump-version.sh
+git commit -am "Release $(cat VERSION)"
+git tag "v$(cat VERSION)" && git push --follow-tags
+```
+
+The release workflow targets the release environment. Configure its review
+rules separately in GitHub. It checks VERSION against the tag and verifies
+the mounted disk image, ZIP, version, architecture, resources, helper and
+sandbox entitlements before uploading. Both programs are checked for direct
+network library links.
+
+Without Developer ID signing and Apple notarization credentials the workflow
+creates only a draft prerelease. A local preview is ad hoc signed. For a
+private draft, push the branch only and choose its exact commit as the
+release target. A tag push triggers the distribution workflow.
+
 ## Conventions
 
 - The repository has a single author. Do not add co-author trailers, tool
   attribution, or "generated by" notes to commits, code, or docs.
 - Comments explain *why*, not *what*. If a line needs a comment to say what it
-  does, rewrite the line. History belongs in git and tests, not inline.
+  does, rewrite the line. History belongs in git and tests, not inline, and no
+  doc comment uses markdown emphasis. The `deslop` skill has the full test.
 - Tests assert behaviour. A test that cannot fail is noise: delete it.
 - Versions are dates: `2026.09.12`, with a fourth component for a second release
   the same day. `CFBundleVersion` is the zero-padded `YYYYMMDDNN`.

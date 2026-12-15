@@ -121,7 +121,7 @@ struct ThroughputTests {
     }
 
     @Test("filtering a million entries", .enabled(if: isEnabled))
-    func filterMillionEntries() {
+    func filterMillionEntries() async {
         let inventory = Self.syntheticInventory(entries: 1_000_000)
         print(String(
             format: "\n  1,000,000 entries, %.1f MB index",
@@ -144,15 +144,23 @@ struct ThroughputTests {
         search.searchText = "file-4242"
         queries.append(("search", search))
 
-        // What the largest disk the app will index costs to search, which is
-        // the number that decides whether this can stay on the thread that
-        // draws: `Settings.maximumEntries` is five million.
+        // Compare serial and interactive searches on exactly the same inventory.
         let biggest = Self.syntheticInventory(entries: 5_000_000)
         var typed = FileQuery()
         typed.searchText = "file-4242"
         _ = InventoryQuery.run(typed, on: biggest)
         let keystroke = InventoryQuery.run(typed, on: biggest)
-        report("search five million entries", keystroke.duration * 1000, budget: 16)
+        report("search five million entries, serial", keystroke.duration * 1000)
+        _ = await InventoryQuery.search(typed, on: biggest)
+        var times: [Double] = []
+        for _ in 0..<7 {
+            let interactive = await InventoryQuery.search(typed, on: biggest)
+            #expect(interactive.nodes == keystroke.nodes)
+            #expect(interactive.matchCount == keystroke.matchCount)
+            times.append(interactive.duration * 1000)
+        }
+        report("search five million entries, median of 7", times.sorted()[3], budget: 16)
+        report("search five million entries, slowest of 7", times.max() ?? 0, budget: 16)
 
         for (label, query) in queries {
             // Twice: the first run pays for whatever the allocator does once.
@@ -170,6 +178,7 @@ struct ThroughputTests {
     /// a diff and a list, and the one that is slow is the one worth knowing.
     @Test("the history screens", .enabled(if: isEnabled))
     func historyScreens() throws {
+        reportMachine()
         let inventory = Self.syntheticTree(entries: 1_000_000)
         print(String(format: "\n  %@ entries", inventory.count.formatted() as NSString))
         let today = DirectorySnapshot(of: inventory, takenAt: Date())
@@ -316,6 +325,26 @@ struct ThroughputTests {
         let elapsed = milliseconds(work)
         report(label, elapsed, budget: budget)
         return elapsed
+    }
+
+    /// What the machine was doing while it was measured.
+    ///
+    /// A budget mark is only worth reading if the machine was fit to judge:
+    /// the same twins table is 16 ms at a load of 3 and 20.5 at a load of 4,
+    /// because allocating its 32 MB costs what the page cache makes it cost.
+    /// `Scripts/benchmark.sh` prints this for the same reason; a run driven
+    /// straight through `swift test` had no way of saying it.
+    static func machineLoad() -> Double {
+        var average = loadavg()
+        var size = MemoryLayout<loadavg>.size
+        guard sysctlbyname("vm.loadavg", &average, &size, nil, 0) == 0 else { return 0 }
+        return Double(average.ldavg.0) / Double(average.fscale)
+    }
+
+    func reportMachine() {
+        let load = Self.machineLoad()
+        let caveat = load > 2.5 ? "  ← busy; treat every ✗ below as unproven" : ""
+        print(String(format: "\n  load average %.2f%@", load, caveat as NSString))
     }
 
     /// One figure, in a column, with the promise it was measured against.

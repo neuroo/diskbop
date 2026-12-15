@@ -36,7 +36,10 @@ public struct DiskBopApp: App {
             MainWindow(model: delegate.model)
         }
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 1120, height: 720)
+        // Wide enough for the Space screen to put its columns beside the list
+        // of what is big below them. Under this it stacks them, which works
+        // and is not what somebody should meet first.
+        .defaultSize(width: 1280, height: 820)
         .windowStyle(.hiddenTitleBar)
         .defaultPosition(.center)
         .commands {
@@ -118,7 +121,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in await model.refreshVolumes(readCapacity: true) }
     }
 
-    /// Tapping a notification opens that disk's Changes tab.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list])
+    }
+
+    /// Open the relevant disk even when only free space is being watched.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,

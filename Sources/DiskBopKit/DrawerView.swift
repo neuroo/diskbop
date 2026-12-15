@@ -20,20 +20,16 @@ struct DrawerView: View {
     /// The drawer is about disks that are *not* here, so the search is too
     /// until somebody says otherwise.
     @State private var includesConnected = false
-    @State private var hits: [Hit] = []
-    @State private var isSearching = false
+    @State private var hits: [LibrarySearch.Hit] = []
+    @State private var displayed: LibrarySearch?
+    @State private var savingSheet = false
 
-    struct Hit: Identifiable {
-        let disk: Disk
-        let node: Int32
-        let name: String
-        let path: String
-        let size: Int64
-        let modified: Date?
-        var id: String { "\(disk.identity.rawValue)-\(node)" }
+    private var request: LibrarySearch {
+        LibrarySearch(search, includingConnected: includesConnected, model: model)
     }
 
     var body: some View {
+        let input = request
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 header
@@ -41,9 +37,14 @@ struct DrawerView: View {
                 Toggle("Include connected disks", isOn: $includesConnected)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 12))
-                    .onChange(of: includesConnected) { runSearch() }
-                if !search.isEmpty {
-                    results
+                if !input.query.searchText.isEmpty {
+                    if input.query.searchText.count < 2 {
+                        Text("Type at least two characters.").foregroundStyle(Palette.inkSoft)
+                    } else if displayed == input {
+                        results
+                    } else {
+                        Text("Looking…").foregroundStyle(Palette.inkSoft)
+                    }
                 }
                 if model.drawerDisks.isEmpty {
                     empty
@@ -55,14 +56,21 @@ struct DrawerView: View {
             }
             .padding(28)
         }
+        .task(id: input) {
+            hits = []
+            displayed = nil
+            let result = await input.run()
+            guard !Task.isCancelled, input == request else { return }
+            hits = result
+            displayed = input
+        }
     }
 
     private var header: some View {
         HStack(alignment: .center, spacing: 16) {
-            Mascot(size: 64)
             VStack(alignment: .leading, spacing: 4) {
-                Text("The Drawer")
-                    .font(.display(34, .bold))
+                Text("Disk library")
+                    .font(.display(21, .semibold))
                     .foregroundStyle(Palette.ink)
                 Text("Every disk DiskBop has seen that isn't connected right now.")
                     .font(.system(size: 15))
@@ -79,10 +87,27 @@ struct DrawerView: View {
     /// One page for the whole drawer. The folder lines come from each disk's
     /// own saved index, and an encrypted disk contributes none (rule 6).
     private func saveSheet() {
-        let sheets = model.drawerDisks.map { disk in
-            (disk: disk, folders: DrawerCard.largestFolders(of: disk) ?? [])
+        guard !savingSheet else { return }
+        savingSheet = true
+        Task {
+            defer { savingSheet = false }
+            var sheets: [(disk: Disk, folders: [(name: String, size: Int64)])] = []
+            for disk in model.drawerDisks {
+                var folders: [(name: String, size: Int64)] = []
+                if let inventory = disk.inventory, !disk.volume.isEncrypted {
+                    let hidden = model.settings.showsHiddenFiles
+                    let children = disk.childIndex
+                    folders = await Task.detached(priority: .userInitiated) {
+                        LibrarySummary.largest(inventory, children: children, includeHidden: hidden)
+                    }.value
+                    guard disk.inventory?.revision == inventory.revision else { continue }
+                }
+                sheets.append((disk, folders))
+            }
+            DiskLabel.saveSheet(for: sheets.filter { entry in
+                model.drawerDisks.contains { $0 === entry.disk }
+            })
         }
-        DiskLabel.saveSheet(for: sheets)
     }
 
     private var searchField: some View {
@@ -91,8 +116,6 @@ struct DrawerView: View {
             TextField("Search every disk DiskBop knows", text: $search)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
-                .onSubmit { runSearch() }
-                .onChange(of: search) { runSearch() }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -108,7 +131,7 @@ struct DrawerView: View {
     private var results: some View {
         VStack(alignment: .leading, spacing: 0) {
             if hits.isEmpty {
-                Text(isSearching ? "Looking…" : "Nothing with that name, on any disk DiskBop knows.")
+                Text("No matching files in the selected indexes.")
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.inkFaint)
                     .padding(14)
@@ -122,7 +145,7 @@ struct DrawerView: View {
                             Text(hit.name)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(Palette.ink)
-                            Text("\(hit.disk.volume.name) · \(hit.path)")
+                            Text("\(hit.diskName) · \(hit.path)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(Palette.inkFaint)
                                 .lineLimit(1)
@@ -142,12 +165,19 @@ struct DrawerView: View {
                                 .foregroundStyle(Palette.inkFaint)
                         }
                         // Only offered when it is actually possible.
-                        if hit.disk.volume.isMounted {
-                            Button("Reveal") { TrashService.reveal(hit.path) }
+                        if hit.canReveal {
+                            Button("Reveal") {
+                                guard request == displayed else { return }
+                                TrashService.reveal(hit.path)
+                            }
                                 .buttonStyle(.bopQuiet)
                         } else {
                             Button("Look through") {
-                                model.select(.disk(hit.disk.identity))
+                                guard request == displayed else { return }
+                                model.select(.disk(hit.identity))
+                                model.tab = .files
+                                model.query.searchText = hit.name
+                                model.runQuery()
                             }
                             .buttonStyle(.bopQuiet)
                         }
@@ -166,8 +196,8 @@ struct DrawerView: View {
 
     private var empty: some View {
         VStack(spacing: 10) {
-            Mascot(size: 88)
-            Text("The drawer is empty")
+            Image(systemName: "archivebox").font(.largeTitle).foregroundStyle(Palette.inkSoft)
+            Text("No saved disks")
                 .font(.display(17, .semibold))
                 .foregroundStyle(Palette.ink)
             Text("Disks you have checked and then unplugged turn up here, "
@@ -179,38 +209,6 @@ struct DrawerView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 60)
         .background { CardBackground() }
-    }
-
-    /// Searches every saved index, connected or not.
-    private func runSearch() {
-        let needle = search.trimmingCharacters(in: .whitespaces)
-        guard needle.count >= 2 else {
-            hits = []
-            return
-        }
-        isSearching = true
-        defer { isSearching = false }
-
-        var found: [Hit] = []
-        let searched = includesConnected ? model.disks : model.drawerDisks
-        for disk in searched {
-            guard let inventory = disk.inventory else { continue }
-            var query = FileQuery()
-            query.searchText = needle
-            query.minimumVisibleBytes = model.settings.minimumVisibleBytes
-            let results = InventoryQuery.run(query, on: inventory, limit: 40)
-            for node in results.nodes.prefix(20) {
-                found.append(Hit(
-                    disk: disk,
-                    node: node,
-                    name: inventory.name(of: Int(node)),
-                    path: inventory.path(of: Int(node)),
-                    size: inventory.allocatedSize[Int(node)],
-                    modified: inventory.modifiedDate(of: Int(node))
-                ))
-            }
-        }
-        hits = Array(found.sorted { $0.size > $1.size }.prefix(60))
     }
 }
 
@@ -224,6 +222,19 @@ private struct DrawerCard: View {
     @State private var isForgetting = false
     @State private var isComparing = false
     @State private var isHovering = false
+    @State private var summary: LibrarySummary?
+
+    private var key: LibrarySummary.Key {
+        LibrarySummary.Key(
+            index: disk.inventory?.revision,
+            media: disk.mediaUpdatedAt,
+            hidden: model.settings.showsHiddenFiles
+        )
+    }
+
+    private var current: LibrarySummary? {
+        summary?.key == key && !disk.volume.isEncrypted ? summary : nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -269,6 +280,14 @@ private struct DrawerCard: View {
         .background {
             CardBackground()
             CardHighlight(isHovering: isHovering, isFocused: isFocused)
+        }
+        .task(id: key) {
+            summary = nil
+            guard let inventory = disk.inventory, !disk.volume.isEncrypted else { return }
+            let value = await LibrarySummary.read(
+                inventory, children: disk.childIndex, table: disk.mediaTable, key: key
+            )
+            if !Task.isCancelled, key == value.key { summary = value }
         }
         .onHover { isHovering = $0 }
         .accessibilityElement(children: .contain)
@@ -337,7 +356,7 @@ private struct DrawerCard: View {
             Text("No file list is kept for an encrypted disk.")
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.inkFaint)
-        } else if let folders = largestFolders, !folders.isEmpty {
+        } else if let folders = current?.folders, !folders.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 Text("What's on it")
                     .font(.system(size: 11, weight: .semibold))
@@ -357,12 +376,12 @@ private struct DrawerCard: View {
                     }
                 }
             }
-        } else {
+        } else if disk.inventory == nil {
             Text("No file list was kept for this disk.")
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.inkFaint)
         }
-        ForEach(largestEvents) { event in
+        ForEach(current?.events ?? []) { event in
             HStack(spacing: 8) {
                 Image(systemName: "photo.on.rectangle.angled")
                     .font(.system(size: 10))
@@ -378,35 +397,6 @@ private struct DrawerCard: View {
                 .font(.system(size: 11))
                 .foregroundStyle(Palette.live)
         }
-    }
-
-    /// The biggest trips on this disk, so one can be found by when it
-    /// happened rather than by what folder somebody put it in.
-    private var largestEvents: [MediaEvents.Event] {
-        guard let inventory = disk.inventory, !disk.mediaTable.isEmpty else { return [] }
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        let set = MediaSet.of(inventory, children: children, table: disk.mediaTable)
-        return MediaEvents.of(set, in: inventory, table: disk.mediaTable)
-            .filter { $0.grouping == .run }
-            .sorted { $0.allocated > $1.allocated }
-            .prefix(3)
-            .reduce(into: []) { $0.append($1) }
-    }
-
-    private var largestFolders: [(name: String, size: Int64)]? {
-        Self.largestFolders(of: disk)
-    }
-
-    /// The five biggest folders on a disk, for its label.
-    static func largestFolders(of disk: Disk) -> [(name: String, size: Int64)]? {
-        guard let inventory = disk.inventory, !inventory.isEmpty else { return nil }
-        let index = disk.childIndex ?? ChildIndex(inventory)
-        return index.children(of: 0)
-            .filter { inventory.isDirectory(Int($0)) }
-            .map { (inventory.name(of: Int($0)), inventory.allocatedSize[Int($0)]) }
-            .sorted { $0.1 > $1.1 }
-            .prefix(5)
-            .map { (name: $0.0, size: $0.1) }
     }
 
     private var actions: some View {
@@ -431,6 +421,6 @@ private struct DrawerCard: View {
     }
 
     private func saveLabel() {
-        DiskLabel.save(for: disk, folders: largestFolders ?? [])
+        DiskLabel.save(for: disk, folders: current?.folders ?? [])
     }
 }

@@ -46,18 +46,29 @@ struct TrashOutcome: Sendable {
 /// else by the time someone presses the button.
 enum TrashService {
 
-    static func move(_ items: [ReviewSelection.Item]) async -> TrashOutcome {
+    typealias Destination = @Sendable (URL) throws -> Void
+
+    static func move(
+        _ items: [ReviewSelection.Item],
+        using destination: @escaping Destination = trash,
+        token: ScanToken = ScanToken()
+    ) async -> TrashOutcome {
         await withCheckedContinuation { continuation in
-            let thread = Thread { continuation.resume(returning: perform(items)) }
+            let thread = Thread {
+                continuation.resume(returning: perform(items, using: destination, token: token))
+            }
             thread.name = "info.neuroo.DiskBop.trash"
             thread.qualityOfService = .userInitiated
             thread.start()
         }
     }
 
-    private static func perform(_ items: [ReviewSelection.Item]) -> TrashOutcome {
+    private static func perform(
+        _ items: [ReviewSelection.Item], using destination: Destination, token: ScanToken
+    ) -> TrashOutcome {
         var outcome = TrashOutcome()
         for item in items {
+            guard !token.isCancelled else { break }
             switch verify(item) {
             case .failure(let reason):
                 outcome.failures.append(
@@ -65,9 +76,7 @@ enum TrashService {
                 )
             case .success:
                 do {
-                    try FileManager.default.trashItem(
-                        at: URL(filePath: item.path), resultingItemURL: nil
-                    )
+                    try destination(URL(filePath: item.path))
                     outcome.moved.append(item.path)
                     outcome.movedBytes += item.allocated
                 } catch {
@@ -99,16 +108,27 @@ enum TrashService {
     /// happened to inherit the number. The path has to still be there, and the
     /// identity at that path has to still match.
     private static func verify(_ item: ReviewSelection.Item) -> Verification {
+        guard !StorageBoundary.isInTrash(item.path) else {
+            return .failure("This item is already in the Trash.")
+        }
         var info = stat()
         guard lstat(item.path, &info) == 0 else {
             return .failure("It's no longer there.")
         }
-        if item.fileID != 0, info.st_ino != item.fileID {
+        guard item.fileID != 0, info.st_ino == item.fileID,
+              item.deviceID == 0 || info.st_dev == item.deviceID else {
             return .failure("A different file is at this location now.")
         }
         let isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
         guard isDirectory == item.isDirectory else {
             return .failure("What's at this location has changed.")
+        }
+        if item.needsLocalFile {
+            let regular = (info.st_mode & S_IFMT) == S_IFREG
+            guard regular, info.st_nlink == 1, info.st_flags & UInt32(SF_DATALESS) == 0,
+                  info.st_blocks > 0, item.modified != Inventory.unknownDate else {
+                return .failure("This file is no longer eligible for cleanup.")
+            }
         }
         if !isDirectory {
             if info.st_size != item.logical {

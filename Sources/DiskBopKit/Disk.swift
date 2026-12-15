@@ -21,6 +21,8 @@ final class Disk: Identifiable {
     enum State: Equatable {
         /// Connected, authorised, and keeping its inventory current.
         case watching
+        /// Reading free space requires no folder grant or index.
+        case capacityOnly
         case updating(ScanPhase)
         /// Watching switched off, or file updates paused by the user.
         case paused
@@ -43,19 +45,38 @@ final class Disk: Identifiable {
 
     nonisolated let identity: VolumeIdentity
     var volume: DiscoveredVolume
+    var isRememberedOnly = false
     var capacity: CapacityReading?
-    var inventory: Inventory?
+    var inventory: Inventory? {
+        didSet {
+            if oldValue?.revision != inventory?.revision { invalidateTools() }
+        }
+    }
+
+    /// Retain the small report between visits, never a second inventory.
+    @ObservationIgnored var tools: (home: String, report: ToolStorage.Report)?
+    @ObservationIgnored var toolTask: Task<Void, Never>?
+    @ObservationIgnored var hasViewedTools = false
+    var toolEstimate: ToolEstimate?
+    var toolFolders: [String: String] = [:] {
+        didSet { if oldValue != toolFolders { invalidateTools() } }
+    }
     var filesUpdatedAt: Date?
     var lastSeen: Date
 
     /// Watching keeps capacity fresh and the inventory current while DiskBop
     /// runs. It is per-disk and off until asked for.
     var isWatching = false
+    var isEjecting = false
+    var ejectIssue: String?
+    var canEject: Bool { !isMap && !isRememberedOnly && volume.canEject }
     /// File updates can be paused on their own, leaving capacity readings
     /// running: they are different costs and deserve different switches.
     var arePausedFileUpdates = false
+    var waitingForMemory = false
 
     var phase: ScanPhase?
+    @ObservationIgnored var isPassiveScan = false
     /// The speedometer. Entries a second worked out from the gap between two
     /// phase events — nothing is timed and nothing polls, so the figure moves
     /// only when the scanner has something new to say.
@@ -77,6 +98,15 @@ final class Disk: Identifiable {
     /// When this disk last said it was filling fast, so it says so at most
     /// once a day.
     var lastFillingFastNotice: Date?
+    var lastLowSpaceNotice: Date?
+    @ObservationIgnored var capacityInFlight = false
+    @ObservationIgnored var wantsReconciliation = false
+    @ObservationIgnored var replay: Task<Void, Never>?
+    @ObservationIgnored var recoveryTask: Task<Void, Never>?
+    @ObservationIgnored var watchID = UUID()
+    @ObservationIgnored var pendingBatch: Set<String> = []
+    @ObservationIgnored var lastSavedRevision: UInt64?
+    @ObservationIgnored var scopeID = UUID()
     /// The index as it was loaded at launch, and when it was written.
     ///
     /// Kept only until the first reconciliation, which is what turns it into
@@ -90,7 +120,17 @@ final class Disk: Identifiable {
     /// An encrypted disk's history, which never reaches a file.
     var memorySnapshots: [DirectorySnapshot] = []
     /// A week of what DiskBop watched happen here.
-    var changeLog = ChangeLog()
+    var changeLog = ChangeLog() {
+        didSet { logRevision &+= 1 }
+    }
+    private(set) var logRevision: UInt64 = 0
+    var historyRevision: UInt64 = 0
+    @ObservationIgnored var snapshotTask: Task<Void, Never>?
+    @ObservationIgnored var gapTask: Task<Void, Never>?
+    @ObservationIgnored var historyLoadID = UUID()
+    @ObservationIgnored var hasLoadedHistory = false
+    @ObservationIgnored var hasLoadedChanges = false
+    @ObservationIgnored var changeReader: Task<ChangeLog, Never>?
     /// The last ten minutes of growing and shrinking, in memory only, for the
     /// "Right now" strip.
     var activity = ActivityRing()
@@ -99,6 +139,9 @@ final class Disk: Identifiable {
     /// and it is made of paths.
     var duplicates: Duplicates.Report?
     var duplicateProgress: DuplicateScan.Progress?
+    @ObservationIgnored var duplicateStop: ScanToken?
+    var duplicateScope: Int32 = 0
+    var duplicateIncludesHidden = false
     var duplicatesTakenAt: Date?
     /// The index the report was made from, so a changed index can say the
     /// report is out of date instead of quietly being wrong.
@@ -110,15 +153,31 @@ final class Disk: Identifiable {
     /// numbers. Shown as current against different numbering, "Keep this one"
     /// would choose somebody else's files for the Trash.
     var duplicatesOfIndex: UInt64 = 0
+    /// Set when anything on the disk changed after the report was made.
+    ///
+    /// The generation answers "have the node numbers moved", which a refresh
+    /// deliberately does not do — so a file going to the Trash left the report
+    /// still offering it. This is the other question: has what it describes
+    /// changed at all.
+    var duplicatesOutOfDate = false
     /// What macOS already recorded about this disk's photos and videos.
     /// Never written to disk for an encrypted one.
-    var mediaTable = MediaTable()
+    var mediaTable = MediaTable() {
+        didSet { mediaRevision &+= 1 }
+    }
+    private(set) var mediaRevision: UInt64 = 0
+    @ObservationIgnored var mediaSave: Task<Void, Never>?
+    /// When a photo or a video on this disk last changed, which is what the
+    /// Reel rebuilds for. Everything else changing is not its business.
+    var mediaUpdatedAt: Date?
     var isGatheringMedia = false
     /// How far the Spotlight query has got, and roughly how far it has to go.
     var mediaGathered = 0
     var mediaToGather = 0
     /// The query in flight, so leaving the tab can stop it.
     var mediaGatherer: SpotlightGatherer?
+    @ObservationIgnored var mediaRefresh: ScanToken?
+    @ObservationIgnored var readToken: ScanToken?
     /// This disk's fingerprints, for finding the same file elsewhere. Built
     /// off the main thread and dropped whenever the index changes.
     var twins: Twins.Table?
@@ -173,6 +232,13 @@ final class Disk: Identifiable {
     // MARK: - The speedometer
 
     /// Starts the clock. Called when a scan begins, not when one is asked for.
+    func clearScanSummary() {
+        scanSummary = nil
+        scanRate = nil
+        scanStartedAt = nil
+        lastProgress = nil
+    }
+
     func beginScan(at moment: Date = Date()) {
         scanStartedAt = moment
         lastProgress = (moment, 0)
@@ -226,11 +292,11 @@ final class Disk: Identifiable {
         // Connection first: a disk that was being read when it was unplugged
         // is disconnected, not busy, and reporting it busy leaves the window
         // with no way back.
-        if volume.isEncrypted, !volume.isMounted { return .locked }
+        if volume.isEncrypted, !volume.isMounted, !isRememberedOnly { return .locked }
         if !volume.isMounted { return .disconnected }
         if let phase { return .updating(phase) }
-        if accessURL == nil { return .needsAccess }
-        if arePausedFileUpdates || !isWatching { return .paused }
+        if accessURL == nil { return isWatching ? .capacityOnly : .needsAccess }
+        if waitingForMemory || arePausedFileUpdates || !isWatching { return .paused }
         return .watching
     }
 
@@ -282,20 +348,19 @@ final class Disk: Identifiable {
         return "Files updated \(Freshness(since: filesUpdatedAt).phrase)"
     }
 
+    var scopeLabel: String? {
+        guard volume.isMounted, let accessURL else { return nil }
+        return hasDiskAccess ? "Whole disk" : "Only \(accessURL.lastPathComponent)"
+    }
+
     /// Never implies whole-disk coverage when only a folder was authorised.
     var scopeNote: String? {
-        guard let accessURL, let inventory else { return nil }
+        guard accessURL != nil, let inventory else { return nil }
         // With the disk unmounted there is no volume URL to compare against,
         // so the scope is genuinely unknown — and "Only Studio drive" is a
         // worse answer than not claiming a scope at all.
         var parts: [String] = []
-        if let volumeURL = volume.url {
-            parts.append(
-                accessURL.standardizedFileURL == volumeURL.standardizedFileURL
-                    ? "Whole disk"
-                    : "Only \(accessURL.lastPathComponent)"
-            )
-        }
+        if let scopeLabel { parts.append(scopeLabel) }
         if !inventory.unreadable.isEmpty {
             let count = inventory.unreadable.count
             parts.append("\(count) folder\(count == 1 ? "" : "s") could not be read")
@@ -303,7 +368,7 @@ final class Disk: Identifiable {
         // Said in the number somebody would recognise from the setting they
         // would have to change, rather than as "partly covered".
         if stoppedAtEntryLimit {
-            parts.append("stopped at \(inventory.count.formatted()) items — "
+            parts.append("stopped at \(inventory.liveCount.formatted()) items — "
                 + "the limit is in Settings")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -343,7 +408,7 @@ final class Disk: Identifiable {
 
 /// What changed while DiskBop was not running.
 ///
-/// It carries a **range**, never a point in time: the app was not there, so
+/// It carries a range, never a point in time: the app was not there, so
 /// the only honest answer is "between when the index was written and when it
 /// was read again" (rule 8).
 struct GapReport: Sendable, Equatable {
@@ -352,8 +417,10 @@ struct GapReport: Sendable, Equatable {
     var changes: [InventoryDiff.FolderChange]
     var bytesAdded: Int64
     var bytesRemoved: Int64
+    var affected: Int?
+    var partial = false
 
-    var isEmpty: Bool { changes.isEmpty }
+    var isEmpty: Bool { changes.isEmpty && bytesAdded == 0 && bytesRemoved == 0 }
 
     /// "Changed while DiskBop wasn't running, between Tue 6:10 pm and Wed 9:02 am"
     var sentence: String {
@@ -387,8 +454,12 @@ extension DiskRecord {
             bookmark: disk.bookmark,
             offloadBookmark: disk.offloadBookmark,
             note: disk.note.isEmpty ? nil : disk.note,
-            allowances: disk.allowances.isEmpty ? nil : disk.allowances
+            allowances: disk.volume.isEncrypted || disk.allowances.isEmpty ? nil : disk.allowances
         )
+        toolFolders = disk.volume.isEncrypted || disk.toolFolders.isEmpty ? nil : disk.toolFolders
+        fileUpdates = disk.arePausedFileUpdates ? .paused : nil
+        lastFillingFastNotice = disk.lastFillingFastNotice
+        lastLowSpaceNotice = disk.lastLowSpaceNotice
     }
 
     /// The card for a disk that is not here. It carries what was true when it
@@ -409,11 +480,16 @@ extension DiskRecord {
         let disk = Disk(volume: volume, lastSeen: lastSeen)
         disk.capacity = capacity
         disk.filesUpdatedAt = filesUpdatedAt
+        disk.isRememberedOnly = true
         disk.isWatching = isWatching
+        disk.arePausedFileUpdates = fileUpdates == .paused
+        disk.lastFillingFastNotice = lastFillingFastNotice
+        disk.lastLowSpaceNotice = lastLowSpaceNotice
         disk.bookmark = bookmark
         disk.offloadBookmark = offloadBookmark
         disk.note = note ?? ""
-        disk.allowances = allowances ?? [:]
+        disk.allowances = isEncrypted ? [:] : allowances ?? [:]
+        disk.toolFolders = isEncrypted ? [:] : toolFolders ?? [:]
         return disk
     }
 }

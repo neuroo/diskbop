@@ -14,7 +14,7 @@ import Foundation
 /// time something opened the file — keyed by file id, so it survives a refresh
 /// renumbering the index.
 ///
-/// **Nothing in here comes from inside a file** unless the owner pressed the
+/// Nothing in here comes from inside a file unless the owner pressed the
 /// button that says it will: Spotlight recorded these when it indexed the
 /// disk, and DiskBop is reading what macOS wrote, not the photo.
 public struct MediaTable: Sendable, Equatable {
@@ -137,15 +137,24 @@ public struct MediaTable: Sendable, Equatable {
     /// asked about again.
     public func stale(against inventory: Inventory) -> [UInt64] {
         var stale: [UInt64] = []
+        visitStale(in: inventory) { node in stale.append(inventory.fileID[node]) }
+        return stale
+    }
+
+    /// The whole-disk media view visits just the stale media already in
+    /// the authorized index, without materializing another list of paths.
+    public func visitStale(in inventory: Inventory, token: ScanToken? = nil, _ body: (Int) -> Void) {
+        guard !inventory.isEmpty else { return }
         for node in 1..<inventory.count {
+            if node & 8191 == 0, Task.isCancelled || token?.isCancelled == true { return }
             let flags = inventory.flags(of: node)
-            guard !flags.contains(.removed), !flags.contains(.directory) else { continue }
+            guard flags.isDisjoint(with: [.removed, .directory, .insidePackage, .symbolicLink])
+            else { continue }
             let kind = inventory.fileKind(of: node)
             guard kind == .image || kind == .video else { continue }
             let id = inventory.fileID[node]
-            if !isCurrent(id, modified: inventory.modified[node]) { stale.append(id) }
+            if !isCurrent(id, modified: inventory.modified[node]) { body(node) }
         }
-        return stale
     }
 }
 

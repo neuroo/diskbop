@@ -39,7 +39,11 @@ struct SettingsView: View {
         .background { WindowBackground() }
         .onChange(of: settings.minimumVisibleBytes) { model.runQuery() }
         .onChange(of: settings.showsHiddenFiles) { model.runQuery() }
+        .onChange(of: settings.maximumEntries) { model.saveRecords() }
         .onChange(of: settings.capacityInterval) { model.scheduleCapacityChecks() }
+        .onChange(of: settings.keepsIndexesForDisconnectedDisks) {
+            model.applyDisconnectedStoragePreference()
+        }
     }
 
     private func pane(@ViewBuilder content: () -> some View) -> some View {
@@ -134,9 +138,10 @@ struct SettingsView: View {
                 .labelsHidden()
                 .fixedSize()
             }
-            note("Past this a scan stops and says the result is partial, rather than quietly "
-                + "showing a short list. About 57 bytes of memory an item.")
-            Divider().overlay(Palette.cardEdge)
+            note("A larger limit uses more memory. DiskBop marks results as partial if the scan stops here. "
+                + "Rescan to apply the new limit to an existing index.")
+        }
+        section("Free space") {
             row("Check free space every") {
                 Picker("", selection: $settings.capacityInterval) {
                     ForEach(Settings.capacityIntervals, id: \.self) { interval in
@@ -176,24 +181,29 @@ struct SettingsView: View {
             note("What lets a disk in the drawer still be searched. See Storage for what it "
                 + "costs.")
         }
-        section("Telling you") {
-            row("Tell me when a disk is filling fast") {
-                Toggle("", isOn: $settings.notifiesWhenFillingFast)
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-            }
-            .onChange(of: settings.notifiesWhenFillingFast) { _, wanted in
-                guard wanted else { return }
-                Task {
-                    // Permission is asked for here, not at launch: an app that
-                    // asks before it has anything to say is asking on spec.
-                    if await !Notices.requestPermission() {
-                        settings.notifiesWhenFillingFast = false
-                    }
+        section("Notifications") {
+            noticeSwitch("Less than 10% free", isOn: $settings.notifiesWhenLow)
+            note("Works from the first check, even when you only watch free space.")
+            Divider().overlay(Palette.cardEdge)
+            noticeSwitch("Filling fast or over a folder limit", isOn: $settings.notifiesWhenFillingFast)
+            note("Disk warnings are limited to one per watched disk per day. "
+                + "External disks are checked when connected or opened.")
+        }
+    }
+
+    private func noticeSwitch(_ label: String, isOn: Binding<Bool>) -> some View {
+        row(label) {
+            Toggle(label, isOn: isOn).toggleStyle(.switch).labelsHidden()
+        }
+        .onChange(of: isOn.wrappedValue) { _, wanted in
+            guard wanted else { return }
+            Task {
+                if await !Notices.requestPermission() {
+                    isOn.wrappedValue = false
+                } else if isOn.wrappedValue {
+                    await model.refreshCapacities(includingExternal: false)
                 }
             }
-            note("One notification when a disk crosses into filling fast, at most once a day "
-                + "per disk. Nothing else ever notifies.")
         }
     }
 

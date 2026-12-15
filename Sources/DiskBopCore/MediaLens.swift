@@ -137,16 +137,22 @@ public struct MediaSet: Sendable {
         under scope: Int32 = 0,
         children: ChildIndex,
         table: MediaTable = MediaTable(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        includeHidden: Bool = true
     ) -> Self {
+        guard children.accounts(for: inventory), InventoryQuery.isNavigable(scope, in: inventory)
+        else { return Self(items: []) }
         let months = YearTable(calendar: calendar)
         var items: [Item] = []
         var stack: [Int32] = [scope]
         while let node = stack.popLast() {
+            if Task.isCancelled { return Self(items: []) }
             for child in children.children(of: node) {
                 let at = Int(child)
                 let flags = inventory.flags(of: at)
-                if flags.contains(.removed) || flags.contains(.symbolicLink) { continue }
+                if at & 4095 == 0, Task.isCancelled { return Self(items: []) }
+                if !flags.isDisjoint(with: [.removed, .symbolicLink, .insidePackage]) { continue }
+                if !includeHidden, !flags.isDisjoint(with: .hiddenTree) { continue }
                 if flags.contains(.directory) {
                     if !flags.contains(.package) { stack.append(child) }
                     continue

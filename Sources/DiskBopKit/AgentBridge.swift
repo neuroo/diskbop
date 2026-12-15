@@ -86,8 +86,6 @@ final class AgentBridge {
         loaded[identity] = entry(for: identity)?.indexWrittenAt ?? Date()
     }
 
-    // MARK: - Watching for it
-
     /// Starts watching the index folder, and reads what is there now.
     ///
     /// The folder rather than the status file, because the same notification

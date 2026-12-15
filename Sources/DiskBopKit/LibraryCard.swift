@@ -96,7 +96,7 @@ struct LibraryCard: View {
         }
         .padding(10)
         .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.surface)
+            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.surface)
         }
     }
 }

@@ -13,7 +13,7 @@ import QuickLookThumbnailing
 /// it:
 ///
 /// - Only for cells on screen and one row either side. Scrolling away cancels.
-/// - Held in memory, capped, and **never written to disk**.
+/// - Held in memory, capped, and never written to disk.
 /// - Never for a file that lives only in iCloud, because generating a preview
 ///   would download it — which is the owner's decision and their bandwidth.
 /// - One at a time on a spinning disk, so the Reel does not turn a hard drive

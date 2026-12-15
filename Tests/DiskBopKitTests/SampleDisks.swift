@@ -31,7 +31,8 @@ enum SampleDisks {
             format: "APFS",
             isReadOnly: false,
             isEncrypted: encrypted,
-            isRoot: root
+            isRoot: root,
+            ejectable: mounted && connection == .external
         )
     }
 
@@ -200,14 +201,16 @@ enum SampleDisks {
         .file("Notes and contracts.pdf", 18_000_000, daysAgo: 40),
     ]
 
-    static func inventory(named name: String = "Studio drive") -> Inventory {
+    static func inventory(
+        named name: String = "Studio drive", items: [Item] = tree, root: URL? = nil
+    ) -> Inventory {
         let storage = InventoryStorage()
         storage.appendRoot(name: name)
 
         // Breadth first, because a directory has to be numbered before the
         // things inside it can point at it — the same order a real scan
         // produces.
-        var pending: [(node: Int32, items: [Item])] = [(0, tree)]
+        var pending: [(node: Int32, items: [Item])] = [(0, items)]
         while !pending.isEmpty {
             let (node, items) = pending.removeFirst()
             var batch = DirectoryBatch(
@@ -230,7 +233,7 @@ enum SampleDisks {
                 pending.append((child, directories[index].children))
             }
         }
-        return storage.finish(root: URL(filePath: "/Volumes/\(name)"), deviceID: 1)
+        return storage.finish(root: root ?? URL(filePath: "/Volumes/\(name)"), deviceID: 1)
     }
 
     private static func entry(_ item: Item, nameOffset: UInt32) -> ScannedEntry {

@@ -10,7 +10,7 @@ import Foundation
 /// filesystem.
 public struct FileQuery: Sendable, Equatable {
 
-    /// **Last changed** means the file's content modification time. Not when it
+    /// Last changed means the file's content modification time. Not when it
     /// was last opened, not when it was created, not when its permissions were
     /// touched. A file copied yesterday keeps the date it had before the copy,
     /// so an old date is a fact about the file and never evidence that nobody
@@ -91,7 +91,7 @@ public struct FileQuery: Sendable, Equatable {
     }
 
     /// The size an item has to reach to be listed at all.
-    var visibilityFloor: Int64 { max(minimumBytes, minimumVisibleBytes) }
+    public var visibilityFloor: Int64 { max(minimumBytes, minimumVisibleBytes) }
 
     /// Whether the controls are showing anything other than their defaults.
     public var isFiltering: Bool { isSearching || includeHidden }
@@ -149,6 +149,8 @@ public struct QueryResults: Sendable {
     /// How many items were left out for being under the size floor. Shown, so
     /// a short list is never mistaken for a complete one.
     public let hiddenBelowFloor: Int
+    /// Files and packages listed separately by the Space view.
+    public let separateLeaves: Int
     public let duration: TimeInterval
 
     public static let none = Self(
@@ -158,6 +160,7 @@ public struct QueryResults: Sendable {
         matchedAllocated: 0,
         hasMore: false,
         hiddenBelowFloor: 0,
+        separateLeaves: 0,
         duration: 0
     )
 }

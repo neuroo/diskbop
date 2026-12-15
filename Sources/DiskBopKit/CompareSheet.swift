@@ -122,7 +122,7 @@ struct CompareSheet: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(Palette.surface)
             }
         }

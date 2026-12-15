@@ -14,6 +14,7 @@ import DiskBopCore
 struct StrataView: View {
 
     let model: AppModel
+    let disk: Disk
     let inventory: Inventory
     /// The disk's own parent-to-children index. Without it this screen builds
     /// one of its own every time it appears, which on a big disk is ten times
@@ -21,27 +22,86 @@ struct StrataView: View {
     var children: ChildIndex?
 
     @State private var strata = Strata.empty
+    /// The rows for the year in view, worked out when it changes rather than
+    /// while the view draws.
+    @State private var rows: [HeavyRow] = []
     /// Which band the keyboard is on. Arrow keys move between them and Return
     /// opens one, the same way the file list works.
     @State private var focused: Int?
 
-    /// So a thin year is still readable and still clickable.
-    private static let minimumHeight: CGFloat = 14
+    private struct YearInput: Equatable {
+        let revision: UInt64
+        let scope: Int32
+        let hidden: Bool
+    }
+    private struct RowInput: Equatable {
+        let input: YearInput
+        let band: Int
+        let floor: Int64
+    }
+
+    @State private var displayed: YearInput?
+    @State private var loadedRows: RowInput?
+
+    private var input: YearInput {
+        YearInput(
+            revision: inventory.revision,
+            scope: model.query.scope,
+            hidden: model.settings.showsHiddenFiles
+        )
+    }
+
+    private var rowInput: RowInput? {
+        guard displayed == input, let chosen else { return nil }
+        return RowInput(input: input, band: chosen.id, floor: model.settings.minimumVisibleBytes)
+    }
+
+    private static let yearsWidth: CGFloat = 264
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().overlay(Palette.cardEdge)
-            if strata.bands.isEmpty {
+            if displayed != input {
+                loading
+            } else if strata.bands.isEmpty {
                 empty
             } else {
-                bands
+                HStack(spacing: 0) {
+                    years
+                    Divider().overlay(Palette.cardEdge)
+                    if loadedRows == rowInput { files } else { loading }
+                }
+                Divider().overlay(Palette.cardEdge)
                 footer
             }
         }
-        .task(id: model.query.scope) {
-            strata = Strata.of(inventory, under: model.query.scope, children: children)
+        .task(id: input) {
+            let request = input
+            let result = await Self.bands(request, in: inventory, children: children)
+            guard !Task.isCancelled, request == input else { return }
+            if displayed?.scope != request.scope { focused = nil }
+            strata = result
+            displayed = request
         }
+        .task(id: rowInput) {
+            guard let request = rowInput, let chosen else { return }
+            let query = yearQuery(chosen)
+            let results = await InventoryQuery.search(query, on: inventory, limit: 60, children: children)
+            guard !Task.isCancelled, request == rowInput else { return }
+            rows = SpaceColumns.heavyRows(nodes: results.nodes, in: inventory, under: request.input.scope)
+            loadedRows = request
+        }
+    }
+
+    nonisolated private static func bands(
+        _ input: YearInput, in inventory: Inventory, children: ChildIndex?
+    ) async -> Strata {
+        Strata.of(inventory, under: input.scope, children: children, includeHidden: input.hidden)
+    }
+
+    private var loading: some View {
+        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var header: some View {
@@ -49,18 +109,9 @@ struct StrataView: View {
             Text("When things were last changed")
                 .font(.display(16, .semibold))
                 .foregroundStyle(Palette.ink)
-            Text("Last changed means the file's contents were modified. "
-                + "It is not when it was last opened.")
+            Text(subtitle)
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.inkSoft)
-            if strata.total > 0 {
-                Text(strata.isPartial
-                    ? "At least \(ByteText.short(strata.total)) in this location."
-                    : "\(ByteText.short(strata.total)) in this location.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.inkSoft)
-                    .monospacedDigit()
-            }
             if strata.isPartial {
                 Text("Some folders could not be read, so these are floors.")
                     .font(.system(size: 11))
@@ -71,32 +122,114 @@ struct StrataView: View {
         .padding(.vertical, 14)
     }
 
-    private var bands: some View {
-        GeometryReader { geometry in
-            let available = geometry.size.height - 24
-            VStack(spacing: 2) {
+    /// One line where there were three. What a file was last changed *is* when
+    /// its contents were modified, and saying so twice was the screen
+    /// explaining its own title.
+    private var subtitle: String {
+        if displayed != input { return "Grouping files by the date they were last modified…" }
+        let total = strata.isPartial
+            ? "At least \(ByteText.short(strata.total))"
+            : ByteText.short(strata.total)
+        return "\(total) grouped by modification date. Opening a file doesn’t change this date."
+    }
+
+    /// The years, as a short list rather than a column of slabs.
+    ///
+    /// Drawn by height, a disk with one heavy year is two screenfuls of empty
+    /// colour with six numbers in it — a lot of window for very little said.
+    /// Uniform rows with a bar carry the same comparison in a fifth of the
+    /// room, and what the screen does with the rest is show the files
+    /// themselves.
+    private var years: some View {
+        ScrollView {
+            LazyVStack(spacing: 2) {
                 ForEach(strata.bands) { band in
                     StrataBand(
                         band: band,
-                        height: height(for: band, in: available),
-                        tint: tint(for: band),
+                        share: share(of: band),
                         isPartial: strata.isPartial,
-                        isFocused: focused == band.id
+                        isChosen: chosen?.id == band.id,
+                        width: Self.yearsWidth - 20
                     ) {
                         focused = band.id
-                        open(band)
                     }
                     .id(band.id)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 12)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
+        .frame(width: Self.yearsWidth)
         .focusable()
         .focusEffectDisabled()
         .onKeyPress(.upArrow) { move(-1); return .handled }
         .onKeyPress(.downArrow) { move(1); return .handled }
         .onKeyPress(.return) { openFocused(); return .handled }
+    }
+
+    /// What is actually in the year somebody picked.
+    ///
+    /// The screen used to answer "when" and then send you to another tab to
+    /// find out "what", which is where its usefulness leaked away. These are
+    /// the same rows the Space screen lists, and they tick into the same
+    /// review list.
+    private var files: some View {
+        HeavyFiles(
+            model: model,
+            disk: disk,
+            inventory: inventory,
+            rows: rows,
+            location: "\(inventory.revision)-\(model.query.scope)-\(chosen?.id ?? -1)",
+            isCurrent: { [shown = loadedRows] in
+                model.selectedDisk === disk && shown != nil && shown == rowInput
+            },
+            title: chosen.map { "Files last changed in \($0.label.lowercased())" }
+                ?? "Files by year",
+            summary: summary,
+            emptyNote: "No files above the minimum size. Adjust it in Browsing settings."
+        )
+        .frame(maxWidth: .infinity)
+    }
+
+    /// The band in view: whichever was picked, or the heaviest year, so the
+    /// screen opens on something rather than on an instruction.
+    private var chosen: Strata.Band? {
+        strata.bands.first { $0.id == focused } ?? strata.bands.max { $0.allocated < $1.allocated }
+    }
+
+    private var summary: String {
+        guard let chosen else { return "Pick a year." }
+        let size = strata.isPartial
+            ? ByteText.atLeast(chosen.allocated)
+            : ByteText.short(chosen.allocated)
+        let share = share(of: chosen)
+        let percentage = share < 0.01 ? "under 1%" : "\(Int((share * 100).rounded()))%"
+        return "\(size) in \(Count.items(chosen.items)) — \(percentage) of what is here. "
+            + "Biggest first."
+    }
+
+    private func share(of band: Strata.Band) -> Double {
+        guard strata.total > 0 else { return 0 }
+        return Double(band.allocated) / Double(strata.total)
+    }
+
+    /// The list corresponds to the selected year even if Files had an
+    /// unrelated search or kind filter the last time it was open.
+    private func yearQuery(_ band: Strata.Band) -> FileQuery {
+        var query = FileQuery()
+        query.scope = model.query.scope
+        query.minimumVisibleBytes = model.settings.minimumVisibleBytes
+        query.includeHidden = model.settings.showsHiddenFiles
+        query.age = age(of: band)
+        return query
+    }
+
+    private func age(of band: Strata.Band) -> FileQuery.Age {
+        guard let year = band.year else { return .unknown }
+        let calendar = Calendar.current
+        let from = calendar.date(from: DateComponents(year: year, month: 1, day: 1)) ?? Date()
+        let to = calendar.date(from: DateComponents(year: year + 1, month: 1, day: 1)) ?? Date()
+        return .between(from: from, to: to)
     }
 
     private func move(_ offset: Int) {
@@ -111,133 +244,127 @@ struct StrataView: View {
     }
 
     private func openFocused() {
-        guard let focused, let band = strata.bands.first(where: { $0.id == focused }) else { return }
-        open(band)
-    }
-
-    private func height(for band: Strata.Band, in available: CGFloat) -> CGFloat {
-        guard strata.total > 0, available > 0 else { return Self.minimumHeight }
-        let share = CGFloat(band.allocated) / CGFloat(strata.total)
-        let spacing = CGFloat(max(strata.bands.count - 1, 0)) * 2
-        return max(Self.minimumHeight, (available - spacing) * share)
-    }
-
-    /// Newest lightest, oldest strongest. Decorative only — every band carries
-    /// its year and its size in words.
-    private func tint(for band: Strata.Band) -> Color {
-        guard band.year != nil, strata.bands.count > 1 else { return Palette.inkFaint }
-        let years = strata.bands.compactMap(\.year)
-        guard let newest = years.max(), let oldest = years.min(), newest != oldest,
-              let year = band.year else { return Palette.accent }
-        let age = Double(newest - year) / Double(newest - oldest)
-        return Palette.accent.opacity(0.30 + 0.65 * age)
+        guard let chosen else { return }
+        open(chosen)
     }
 
     private var footer: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("A folder's date is the newest file inside it, so only files are counted here.")
-            if strata.cloudOnlyItems > 0 {
-                Text("\(Count.items(strata.cloudOnlyItems)) only in iCloud take no room here.")
-            }
-            if strata.bands.contains(where: { $0.allocated < strata.total / 100 }) {
-                Text("Some years are drawn at minimum height.")
-            }
+        Text(notes.joined(separator: " "))
+            .font(.system(size: 11))
+            .foregroundStyle(Palette.inkFaint)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+    }
+
+    /// One line rather than three stacked. Each of these is worth saying and
+    /// none of them is worth a paragraph of its own.
+    private var notes: [String] {
+        var notes = ["Totals include files below the display limit."]
+        if strata.cloudOnlyItems > 0 {
+            notes.append(strata.cloudOnlyItems == 1
+                ? "1 item only in iCloud takes no room here."
+                : "\(strata.cloudOnlyItems.formatted()) items only in iCloud take no room here.")
         }
-        .font(.system(size: 11))
-        .foregroundStyle(Palette.inkFaint)
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
+        return notes
     }
 
     private var empty: some View {
-        VStack(spacing: 10) {
-            Mascot(size: 72)
-            Text("Nothing to stack up here")
-                .font(.display(16, .semibold))
-                .foregroundStyle(Palette.ink)
-            Text("This location has no files with a size.")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.inkSoft)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(40)
+        EmptyState(
+            title: "Nothing to stack up here",
+            detail: "This location has no files with a size."
+        )
     }
 
-    /// Clicking a band shows exactly the files in it.
+    /// Takes the year over to the file list, with its filter set. The files
+    /// are on this screen now, so this is for going on to do something the
+    /// full list does — sorting another way, or narrowing by kind.
     private func open(_ band: Strata.Band) {
-        var query = model.query
-        if let year = band.year {
-            let calendar = Calendar.current
-            let from = calendar.date(from: DateComponents(year: year, month: 1, day: 1)) ?? Date()
-            let to = calendar.date(from: DateComponents(year: year + 1, month: 1, day: 1)) ?? Date()
-            query.age = .between(from: from, to: to)
-        } else {
-            query.age = .unknown
-        }
-        model.query = query
+        guard displayed == input else { return }
+        model.query = yearQuery(band)
         model.tab = .files
         model.runQuery()
     }
 }
 
+/// One layer.
+///
+/// The label sits at the top of the layer, not in the middle of it. Centred,
+/// a year holding half the disk is a slab of colour with a line of text
+/// floating in the void of it; anchored, a tall layer reads as a labelled
+/// stratum and a thin one reads the same way.
+/// One year.
+///
+/// The same shape as every other row in the app now: plain, with the share as
+/// a rule underneath. It was a slab whose height was its size, which looked
+/// like a section through a disk and read like six numbers spread over two
+/// screenfuls.
 private struct StrataBand: View {
     let band: Strata.Band
-    let height: CGFloat
-    let tint: Color
+    let share: Double
     /// A floor rather than a total, because something in scope could not be
     /// read.
     var isPartial = false
-    var isFocused = false
-    var onOpen: () -> Void
+    var isChosen = false
+    let width: CGFloat
+    var onChoose: () -> Void
 
     @State private var isHovering = false
 
+    private static let gauge: CGFloat = 3
+
     var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: 10) {
-                Text(band.label)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.ink)
-                    .frame(width: 96, alignment: .leading)
-                Text(isPartial
-                    ? ByteText.atLeast(band.allocated)
-                    : ByteText.short(band.allocated))
-                    .font(.system(size: 12))
-                    .monospacedDigit()
-                    .foregroundStyle(Palette.inkSoft)
-                Text(Count.items(band.items))
-                    .font(.system(size: 11))
-                    .foregroundStyle(Palette.inkFaint)
-                Spacer(minLength: 0)
+        Button(action: onChoose) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(band.label)
+                        .font(.system(size: 12.5, weight: isChosen ? .semibold : .regular))
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(isPartial
+                        ? ByteText.atLeast(band.allocated)
+                        : ByteText.short(band.allocated))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Palette.ink)
+                }
+                (
+                    Text(percentage.map { "\($0)  ·  " } ?? "")
+                        .font(.system(size: 11, weight: .medium))
+                    + Text(Count.items(band.items)).font(.system(size: 11))
+                )
+                .monospacedDigit()
+                .foregroundStyle(Palette.inkSoft)
+
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Palette.track)
+                    Capsule()
+                        .fill(isChosen ? Palette.accent : Palette.accent.opacity(0.5))
+                        .frame(width: max(Self.gauge, width * min(max(share, 0), 1)))
+                }
+                .frame(width: width, height: Self.gauge)
             }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(width: width + 18, alignment: .leading)
             .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint)
-                    .overlay {
-                        // The unknown-date band is hatched, never merged into
-                        // a year and never mistaken for one.
-                        if band.year == nil {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(
-                                    Palette.inkFaint,
-                                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
-                                )
-                        }
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                Palette.accent,
-                                lineWidth: isHovering || isFocused ? 1.5 : 0
-                            )
-                    }
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isChosen ? Palette.accentSoft : (isHovering ? Palette.windowTop : .clear))
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .accessibilityLabel("\(band.label), \(ByteText.short(band.allocated)), \(Count.items(band.items))")
+        .accessibilityLabel(
+            "\(band.label), \(ByteText.short(band.allocated)), "
+                + "\(percentage ?? "no room"), \(Count.items(band.items))"
+        )
+    }
+
+    /// Never rounded to zero while there is anything there: a year with a few
+    /// megabytes in it is not none of the disk.
+    private var percentage: String? {
+        guard share > 0 else { return nil }
+        return share < 0.01 ? "<1%" : "\(Int((share * 100).rounded()))%"
     }
 }

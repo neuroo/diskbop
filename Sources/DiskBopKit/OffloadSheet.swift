@@ -30,9 +30,20 @@ struct OffloadSheet: View {
     /// sheet with forty items in it did forty passes over a million entries,
     /// on every redraw.
     @State private var sharedWarning: String?
+    @State private var blocking: String?
+    @State private var approved: Selection?
+
+    private struct Selection: Equatable {
+        let revision: UInt64
+        let scan: UInt64?
+    }
+
+    private var selection: Selection {
+        Selection(revision: model.review.revision, scan: disk.inventory?.revision)
+    }
 
     private var items: [ReviewSelection.Item] { model.review.chosen }
-    private var total: Int64 { items.reduce(0) { $0 + $1.allocated } }
+    private var total: Int64 { items.reduce(0) { $0 + $1.logical } }
 
     private var candidates: [Disk] {
         model.disks.filter {
@@ -60,7 +71,14 @@ struct OffloadSheet: View {
         .frame(width: 640, height: 560)
         .background { WindowBackground() }
         .onAppear { if destination == nil { destination = candidates.first } }
-        .task(id: items.count) { sharedWarning = sharedStorageWarning() }
+        .task(id: selection) { await checkSelection() }
+        .interactiveDismissDisabled(model.offloadRun != nil)
+        .onChange(of: destination?.identity, initial: true) {
+            problem = nil
+            grant?.release()
+            folder = destination.flatMap { model.offloadFolder(on: $0) }
+            grant = folder.flatMap { FolderAccess.Grant(url: $0) }
+        }
     }
 
     private var header: some View {
@@ -102,7 +120,7 @@ struct OffloadSheet: View {
                     .foregroundStyle(Palette.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let problem {
+            if let problem = blocking ?? problem {
                 Text(problem)
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.warning)
@@ -124,34 +142,34 @@ struct OffloadSheet: View {
         return root.appending(path: relative).path(percentEncoded: false)
     }
 
-    /// Chosen items whose bytes are shared with something that is not chosen.
-    ///
-    /// One map for the whole list rather than a walk of the index per item.
-    private func sharedStorageWarning() -> String? {
-        guard let inventory = disk.inventory else { return nil }
-        let groups = StorageGroups(inventory)
-        guard !groups.isEmpty else { return nil }
-        let chosen = Set(items.map(\.path))
-        var names: [String] = []
-        for item in items {
-            guard let node = disk.childIndex?.node(for: item.path, in: inventory) else { continue }
-            let others = groups.sharing(with: Int(node), in: inventory)
-            guard others.contains(where: { !chosen.contains(inventory.path(of: Int($0))) }) else {
-                continue
-            }
-            names.append(item.name)
+    private func checkSelection() async {
+        let current = selection
+        guard let inventory = disk.inventory else { return }
+        let result = await ReviewCheck(
+            inventory: inventory,
+            children: disk.childIndex,
+            identity: disk.identity,
+            name: disk.volume.name,
+            twins: nil
+        ).run(items)
+        guard !Task.isCancelled, selection == current else { return }
+        sharedWarning = result.sharing.isEmpty ? nil
+            : "Some files share storage with other copies. Moving them may free less space than shown."
+        if !result.changed.isEmpty {
+            blocking = "A selection changed. Review it again before copying."
+        } else if items.contains(where: \.isCloudOnly) {
+            blocking = "Some files are only in iCloud. Download them in Finder first."
+        } else if items.contains(where: { $0.node < 1 || $0.needsLocalFile }) {
+            blocking = "Remove app cleanup items from this list before moving your files."
+        } else {
+            blocking = nil
         }
-        guard let first = names.first else { return nil }
-        let subject = names.count == 1
-            ? "“\(first)” shares its storage"
-            : "\(names.count) of these share their storage"
-        return "\(subject) with a file you have not chosen. Moving them frees nothing on "
-            + "\(disk.volume.name) until the others go too."
+        approved = current
     }
 
     private var target: URL? {
-        folder
-            ?? destination.flatMap { model.offloadFolder(on: $0) }
+        guard problem == nil else { return nil }
+        return folder
             ?? destination?.accessURL
             ?? destination?.volume.url
     }
@@ -159,16 +177,15 @@ struct OffloadSheet: View {
     /// The path under the checked folder is preserved under the destination,
     /// so a trip that was in Movies/2019 still is.
     private func relativePath(of item: ReviewSelection.Item) -> String {
-        let base = disk.accessURL?.path(percentEncoded: false) ?? disk.inventory?.rootPath ?? ""
-        guard item.path.hasPrefix(base + "/") else {
-            return (item.path as NSString).lastPathComponent
-        }
-        return String(item.path.dropFirst(base.count + 1))
+        guard let base = disk.inventory?.rootPath else { return item.name }
+        let prefix = base == "/" ? "/" : base + "/"
+        guard item.path.hasPrefix(prefix) else { return item.name }
+        return String(item.path.dropFirst(prefix.count))
     }
 
     private var list: some View {
         ScrollView {
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(items) { item in
                     HStack(spacing: 10) {
                         Image(systemName: item.isPackage
@@ -188,7 +205,7 @@ struct OffloadSheet: View {
                                 .truncationMode(.middle)
                         }
                         Spacer(minLength: 8)
-                        Text(ByteText.short(item.allocated))
+                        Text(ByteText.short(item.logical))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(Palette.inkSoft)
@@ -203,8 +220,8 @@ struct OffloadSheet: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("The originals go to the Trash on \(disk.volume.name) and still take up space "
-                + "there until it is emptied.")
+            Text("DiskBop checks each copy before moving the original to the Trash on \(disk.volume.name). "
+                + "Space is freed when you empty the Trash.")
                 .font(.system(size: 11))
                 .foregroundStyle(Palette.inkFaint)
                 .fixedSize(horizontal: false, vertical: true)
@@ -218,16 +235,18 @@ struct OffloadSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(verb) { start() }
                     .buttonStyle(.bopFilled)
-                    .disabled(target == nil || items.isEmpty)
+                    .disabled(!canStart)
             }
         }
         .padding(20)
     }
 
     /// The button says the whole thing.
-    private var verb: String {
-        let name = destination?.volume.name ?? "the disk"
-        return "Copy \(items.count) to \(name), check them, then move the originals to the Trash"
+    private var verb: String { "Copy, verify & move originals to Trash" }
+
+    private var canStart: Bool {
+        target != nil && !items.isEmpty && blocking == nil && problem == nil && approved == selection
+            && candidates.contains { $0 === destination } && disk.allowsFileChanges
     }
 
     private func chooseFolder() {
@@ -239,68 +258,47 @@ struct OffloadSheet: View {
         if let url = destination?.volume.url { panel.directoryURL = url }
         NSApp.activate()
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let destination, FolderAccess.belongs(url, to: destination.volume) else {
+            grant?.release()
+            grant = nil
+            folder = nil
+            problem = "Choose a folder on the selected disk."
+            return
+        }
+        grant?.release()
+        problem = nil
         folder = url
         grant = FolderAccess.Grant(url: url)
-        // Kept, so the next offload to this disk does not ask again.
-        if let destination { model.rememberOffloadFolder(url, on: destination) }
+        model.rememberOffloadFolder(url, on: destination)
     }
 
     private func start() {
-        guard let target, let destination else { return }
-        problem = nil
-        let prepared = items.map { item in
-            Offload.Item(
-                path: item.path,
-                relativePath: relativePath(of: item),
-                bytes: item.allocated,
-                fileID: item.fileID,
-                modified: item.modified,
-                isDirectory: item.isDirectory
-            )
-        }
-        // A file whose bytes are in iCloud cannot be copied without
-        // downloading it, which is the owner's decision and their bandwidth.
-        let inCloud = items.filter { item in
-            guard let inventory = disk.inventory,
-                  let node = disk.childIndex?.node(for: item.path, in: inventory) else {
-                return false
-            }
-            return inventory.flags(of: Int(node)).contains(.dataless)
-        }
-        guard inCloud.isEmpty else {
-            problem = inCloud.count == 1
-                ? "“\(inCloud[0].name)” is only in iCloud. Download it in Finder first."
-                : "\(inCloud.count) of these are only in iCloud. Download them in Finder first."
+        guard canStart, let target, let destination, let root = disk.inventory?.rootPath else { return }
+        let prepared = Offload.prepared(items, root: root)
+        guard !prepared.isEmpty else {
+            problem = "Review these items in the current folder before copying."
             return
         }
-
-        do {
-            try Offload.check(prepared, into: target)
-        } catch Offload.Failure.notEnoughRoom(let needs, let has) {
-            problem = "\(destination.volume.name) has \(ByteText.short(has)) free and these "
-                + "need \(ByteText.short(needs))."
-            return
-        } catch Offload.Failure.destinationInsideSource {
-            problem = "That folder is inside something you chose to move."
-            return
-        } catch {
-            problem = "That folder can't be written to."
-            return
-        }
+        let sourceID = disk.scopeID
+        let destinationID = destination.scopeID
+        let confirmed = selection
         Task {
+            guard disk.scopeID == sourceID, destination.scopeID == destinationID,
+                  confirmed == selection else {
+                return
+            }
             await model.runOffload(prepared, from: disk, to: destination, at: target, grant: grant)
         }
     }
 }
 
-/// While it runs. One line saying exactly where it is.
 private struct OffloadProgressView: View {
     let run: OffloadRun
     var onStop: () -> Void
 
     var body: some View {
         VStack(spacing: 14) {
-            Mascot(size: 72, face: .alert)
+            Image(systemName: "arrow.right.doc").font(.largeTitle).foregroundStyle(Palette.inkSoft)
             Text(run.headline)
                 .font(.display(17, .semibold))
                 .foregroundStyle(Palette.ink)
@@ -324,7 +322,7 @@ private struct OffloadOutcomeView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Mascot(size: 76)
+            Image(systemName: "externaldrive").font(.largeTitle).foregroundStyle(Palette.inkSoft)
             Text(outcome.headline)
                 .font(.display(19, .bold))
                 .foregroundStyle(Palette.ink)
@@ -338,7 +336,7 @@ private struct OffloadOutcomeView: View {
             if !outcome.failures.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(outcome.failures, id: \.name) { failure in
+                        ForEach(Array(outcome.failures.enumerated()), id: \.offset) { _, failure in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(failure.name)
                                     .font(.system(size: 12, weight: .medium))

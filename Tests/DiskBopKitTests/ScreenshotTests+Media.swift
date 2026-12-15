@@ -16,10 +16,10 @@ import Testing
 extension ScreenshotTests {
 
     @Test("the reel", .enabled(if: isEnabled))
-    func mediaScreen() throws {
+    func mediaScreen() async throws {
         let model = SampleDisks.model()
         model.tab = .media
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 760),
             named: "19-media"
@@ -27,18 +27,17 @@ extension ScreenshotTests {
     }
 
     @Test("the reel, with a lens on", .enabled(if: isEnabled))
-    func mediaBursts() throws {
+    func mediaBursts() async throws {
         let model = SampleDisks.model()
         model.tab = .media
         model.mediaQuery.lens = .bursts
         // Opened, which is what a burst looks like once somebody asks to see
         // what is in it.
         let disk = try #require(model.selectedDisk)
-        let inventory = try #require(disk.inventory)
-        let set = model.mediaSet(for: disk)
+        _ = try #require(disk.inventory)
+        let set = ModelFixtures.mediaSet(on: disk, in: model)
         model.expandedStacks = Set(MediaGrouping.bursts(in: set).map(\.leader))
-        _ = inventory
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 760),
             named: "20-media-bursts"
@@ -46,11 +45,11 @@ extension ScreenshotTests {
     }
 
     @Test("the reel on a disk Spotlight hasn't indexed", .enabled(if: isEnabled))
-    func mediaWithoutSpotlight() throws {
+    func mediaWithoutSpotlight() async throws {
         let model = SampleDisks.model()
         model.tab = .media
         model.selectedDisk?.mediaTable = MediaTable()
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 760),
             named: "21-media-no-spotlight"
@@ -58,14 +57,14 @@ extension ScreenshotTests {
     }
 
     @Test("sifting", .enabled(if: isEnabled))
-    func siftScreen() throws {
+    func siftScreen() async throws {
         let model = SampleDisks.model()
         model.tab = .media
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
-        let media = model.mediaSet(for: disk)
+        let media = ModelFixtures.mediaSet(on: disk, in: model)
         model.sift(media.items.map(\.node), on: disk)
-        try renderBoth(
+        try await renderBoth(
             SiftView(model: model, disk: disk, inventory: inventory)
                 .frame(width: 900, height: 620),
             size: CGSize(width: 900, height: 620),
@@ -74,22 +73,21 @@ extension ScreenshotTests {
     }
 
     @Test("moving an event to a disk", .enabled(if: isEnabled))
-    func offloadSheet() throws {
+    func offloadSheet() async throws {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
-        let inventory = try #require(disk.inventory)
-        let media = model.mediaSet(for: disk)
+        _ = try #require(disk.inventory)
+        let media = ModelFixtures.mediaSet(on: disk, in: model)
         model.choose(media.items.prefix(4).map(\.node), on: disk)
-        try renderBoth(
+        try await renderBoth(
             OffloadSheet(model: model, disk: disk),
             size: CGSize(width: 640, height: 560),
             named: "23-offload-sheet"
         )
-        _ = inventory
     }
 
     @Test("what the move did", .enabled(if: isEnabled))
-    func offloadOutcome() throws {
+    func offloadOutcome() async throws {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
         model.offloadOutcome = OffloadOutcome(
@@ -103,7 +101,7 @@ extension ScreenshotTests {
                 reason: "only in iCloud, download it in Finder first"
             )]
         )
-        try renderBoth(
+        try await renderBoth(
             OffloadSheet(model: model, disk: disk),
             size: CGSize(width: 640, height: 560),
             named: "24-offload-outcome"
@@ -111,12 +109,12 @@ extension ScreenshotTests {
     }
 
     @Test("where the media came from", .enabled(if: isEnabled))
-    func mediaSources() throws {
+    func mediaSources() async throws {
         let model = SampleDisks.model()
         model.tab = .media
         model.mediaQuery.lens = .all
         model.isShowingSources = true
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 760),
             named: "25-sources"
@@ -128,7 +126,7 @@ extension ScreenshotTests {
     /// thousand things, a library, a file that lives in iCloud and so frees
     /// nothing, and an ordinary file that needs no explaining at all.
     @Test("review, with what each thing actually is", .enabled(if: isEnabled))
-    func reviewSheet() throws {
+    func reviewSheet() async throws {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
         let inventory = try #require(disk.inventory)
@@ -146,7 +144,7 @@ extension ScreenshotTests {
         }
         #expect(model.review.count == 4)
 
-        try renderBoth(
+        try await renderBoth(
             ReviewSheet(model: model, disk: disk),
             size: CGSize(width: 620, height: 560),
             named: "27-review"

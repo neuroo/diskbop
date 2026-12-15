@@ -49,5 +49,55 @@ struct RefreshLinkTests {
         )
     }
 
-    /// One name carries a hard link's storage and the rest carry zero, which
+    @Test("A new link in another folder shares storage even if its original folder was quiet")
+    func differentFolder() throws {
+        var fixture = try FixtureTree(name: "different-folder")
+        defer { fixture.remove() }
+        try fixture.file("one/original.dat", bytes: 301_000)
+        try fixture.file("two/unrelated.dat", bytes: 2048)
+        var inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        let baseline = inventory.totalAllocated
+        try fixture.hardLink("two/link.dat", to: "one/original.dat")
+        let dirty = [fixture.root.appending(path: "two").path]
+        let changes = InventoryRefresh.apply(dirtyPaths: dirty, to: &inventory)
+        #expect(inventory.totalAllocated == baseline)
+        #expect(changes.allocatedDelta == 0)
+        let children = ChildIndex(inventory)
+        let link = try #require(children.node(for: dirty[0] + "/link.dat", in: inventory))
+        #expect(inventory.flags(of: Int(link)).contains(.duplicateLink))
+
+        let url = fixture.root.appending(path: "two/link.dat")
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: 32)
+        try handle.close()
+        let edit = InventoryRefresh.apply(dirtyPaths: dirty, to: &inventory)
+        let scanned = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        #expect(inventory.totalAllocated == scanned.totalAllocated)
+        #expect(inventory.totalLogical == scanned.totalLogical)
+        #expect(edit.allocatedDelta == scanned.totalAllocated - baseline)
+    }
+
+    @Test("Grafts containing links to existing files and deleted carriers match a full scan")
+    func acrossGraft() throws {
+        var fixture = try FixtureTree(name: "grafted-links")
+        defer { fixture.remove() }
+        try fixture.file("original.dat", bytes: 40_000)
+        var inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        let baseline = inventory.totalAllocated
+        try fixture.file("fresh/seed.dat", bytes: 100)
+        try fixture.hardLink("fresh/link.dat", to: "original.dat")
+        let root = inventory.rootPath
+        let added = InventoryRefresh.apply(dirtyPaths: [root], to: &inventory)
+        #expect(inventory.totalAllocated == fixture.allocatedBytes())
+        #expect(added.allocatedDelta == inventory.totalAllocated - baseline)
+        try FileManager.default.removeItem(at: fixture.root.appending(path: "original.dat"))
+        let removed = InventoryRefresh.apply(dirtyPaths: [root], to: &inventory)
+        let fullScan = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        #expect(inventory.totalAllocated == fullScan.totalAllocated)
+        #expect(removed.allocatedDelta == 0)
+        try FileManager.default.removeItem(at: fixture.root.appending(path: "fresh"))
+        let last = InventoryRefresh.apply(dirtyPaths: [root], to: &inventory)
+        #expect(last.allocatedDelta == -baseline - added.allocatedDelta)
+        #expect(inventory.totalAllocated == 0)
+    }
 }

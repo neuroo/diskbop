@@ -8,9 +8,9 @@ import Foundation
 /// The portable engine: `FileManager`'s enumerator with the same properties
 /// prefetched that the bulk engine asks the kernel for.
 ///
-/// It exists for two reasons, and neither is a hedge. It is the **reference**
+/// It exists for two reasons, and neither is a hedge. It is the reference
 /// the fast engine is measured and checked against — `ScannerAgreementTests`
-/// requires the two to produce the same tree — and it is the **fallback** for
+/// requires the two to produce the same tree — and it is the fallback for
 /// a filesystem that answers `getattrlistbulk` with a different attribute set
 /// than it was asked for, where parsing by fixed offsets would invent sizes.
 ///
@@ -36,6 +36,23 @@ public enum FoundationDirectoryScanner {
         .fileSizeKey, .totalFileAllocatedSizeKey, .contentModificationDateKey,
     ]
 
+    private static let requested = Set(keys)
+
+    private static func isFolder(_ path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+        return exists && isDirectory.boolValue
+    }
+
+    private static func contents(of root: URL, options: ScanOptions) -> FileManager.DirectoryEnumerator? {
+        var enumerationOptions: FileManager.DirectoryEnumerationOptions = [.producesRelativePathURLs]
+        if !options.includeHidden { enumerationOptions.insert(.skipsHiddenFiles) }
+
+        return FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: keys, options: enumerationOptions
+        )
+    }
+
     public static func scan(
         root: URL,
         options: ScanOptions = ScanOptions(),
@@ -44,68 +61,65 @@ public enum FoundationDirectoryScanner {
     ) -> Result<ScanResult, ScanFailure> {
         let started = DispatchTime.now()
         let path = root.path(percentEncoded: false)
-        var rootIsFolder: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &rootIsFolder),
-              rootIsFolder.boolValue else {
-            return .failure(ScanFailure(path: path, errorCode: ENOTDIR))
-        }
-
+        let options = options.scoped(to: path)
+        guard isFolder(path) else { return .failure(ScanFailure(path: path, errorCode: ENOTDIR)) }
         let storage = InventoryStorage()
         storage.appendRoot(name: root.lastPathComponent.isEmpty ? path : root.lastPathComponent)
 
-        var enumerationOptions: FileManager.DirectoryEnumerationOptions = [.producesRelativePathURLs]
-        if !options.includeHidden { enumerationOptions.insert(.skipsHiddenFiles) }
-
-        guard let enumerator = FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: keys, options: enumerationOptions
-        ) else {
+        guard let enumerator = contents(of: root, options: options) else {
             return .failure(ScanFailure(path: path, errorCode: EACCES))
         }
-
         let rootVolume = try? root.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
         var frontier = Frontier()
         var statistics = ScanStatistics()
         var reachedLimit = false
         var reporter = ProgressReporter(progress)
 
-        while let url = enumerator.nextObject() as? URL {
-            if token.isCancelled { break }
-            if storage.count >= options.maximumEntries {
-                reachedLimit = true
-                break
+        // Foundation can retain the URLs and their prefetched properties
+        // until the surrounding thread drains its autorelease pool.
+        var finished = false
+        while !finished && !token.isCancelled {
+            autoreleasepool {
+                for _ in 0..<256 {
+                    guard !token.isCancelled, let url = enumerator.nextObject() as? URL else {
+                        finished = true
+                        break
+                    }
+                    if storage.count >= options.maximumEntries {
+                        finished = true
+                        reachedLimit = true
+                        break
+                    }
+                    guard enumerator.level >= 1 else { continue }
+                    frontier.descend(to: enumerator.level)
+                    guard let values = try? url.resourceValues(forKeys: requested) else {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    if isDirectory(values), !crossable(url, rootVolume: rootVolume, options: options) {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    let node = append(url, values, at: frontier, options: options, to: storage)
+                    if isDirectory(values) {
+                        statistics.directories += 1
+                        frontier.enter(node, named: url.lastPathComponent)
+                    }
+                    reporter.report(storage, directory: url.lastPathComponent)
+                }
             }
-            let level = enumerator.level
-            guard level >= 1 else { continue }
-            frontier.descend(to: level)
-            guard let values = try? url.resourceValues(forKeys: Set(keys)) else {
-                enumerator.skipDescendants()
-                continue
-            }
-            // Only a directory can be a mount point, so only a directory pays
-            // for the volume check.
-            if isDirectory(values), !crossable(url, rootVolume: rootVolume, options: options) {
-                enumerator.skipDescendants()
-                continue
-            }
-
-            let node = append(url, values, at: frontier, options: options, to: storage)
-            if isDirectory(values) {
-                statistics.directories += 1
-                frontier.enter(node, named: url.lastPathComponent)
-            }
-            reporter.report(storage, directory: url.lastPathComponent)
         }
 
         statistics.entries = storage.count - 1
         statistics.workerCount = 1
         statistics.engine = engineName
-        statistics.duration = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
-
         let deviceID = (try? FileManager.default.attributesOfItem(atPath: path)[.systemNumber]) as? Int32
+        let inventory = Inventory.finished(
+            storage, root: root, deviceID: deviceID ?? 0, stoppedEarly: reachedLimit
+        )
+        statistics.duration = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
         return .success(ScanResult(
-            inventory: Inventory.finished(
-                storage, root: root, deviceID: deviceID ?? 0, stoppedEarly: reachedLimit
-            ),
+            inventory: inventory,
             statistics: statistics,
             wasCancelled: token.isCancelled,
             reachedEntryLimit: reachedLimit
@@ -120,6 +134,8 @@ public enum FoundationDirectoryScanner {
         rootVolume: (NSCopying & NSSecureCoding & NSObjectProtocol)?,
         options: ScanOptions
     ) -> Bool {
+        if options.avoidsDataMirror, url.lastPathComponent == "Data",
+           url.absoluteURL.path == "/System/Volumes/Data" { return false }
         guard !options.crossMountPoints, let rootVolume,
               let volume = try? url.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
         else { return true }

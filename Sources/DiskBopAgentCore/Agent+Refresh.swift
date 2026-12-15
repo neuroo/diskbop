@@ -21,38 +21,80 @@ extension Agent {
     func watch(_ disk: WatchedDisk) {
         guard disk.watcher == nil else { return }
         let identity = disk.identity
+        let owner = disk.watchID
         disk.watcher = FileWatcher(
             paths: [disk.root.path(percentEncoded: false)]
         ) { [weak self] changes in
-            Task { @MainActor [weak self] in self?.absorb(changes, for: identity) }
+            Task { @MainActor [weak self] in
+                guard let self, self.disks[identity]?.watchID == owner else { return }
+                self.absorb(changes, for: identity)
+            }
         }
     }
 
     func absorb(_ changes: FileChanges, for identity: VolumeIdentity) {
-        guard let disk = disks[identity] else { return }
+        guard let disk = disks[identity], !disk.wantsReconciliation else { return }
         if changes.needsFullReconciliation {
-            // The events no longer describe what happened, so patching would
-            // be a guess. The whole authorised scope is read again.
-            disk.pending.removeAll()
-            disk.refreshTask?.cancel()
-            disk.refreshTask = nil
-            Task { await self.reconcile(identity) }
+            disk.pending = []
+            disk.wantsReconciliation = true
+            scheduleRefresh(for: identity)
             return
         }
         // Against the folder this agent was handed, not against a global: it
         // is the whole point of the guard that "ours" means exactly the place
         // this process writes.
-        let theirs = IndexUpkeep.worthRefreshing(changes.directories, own: paths.ownPath)
-        guard !theirs.isEmpty else { return }
-        disk.pending.formUnion(theirs)
-        scheduleRefresh(for: identity)
+        let own = paths.ownPath
+        disk.enqueue(changes.directories.lazy.filter { !IndexUpkeep.isOwnWrite($0, under: own) })
+        if disk.wantsReconciliation || !disk.pending.isEmpty { scheduleRefresh(for: identity) }
+    }
+
+    /// The app can hand us a snapshot from before the helper was running.
+    /// The live watcher is in place before replay, so events during catch-up
+    /// stay queued even if the new scan takes a long time.
+    func catchUpWhileAway(_ disk: WatchedDisk) {
+        disk.replay?.cancel()
+        let inventory = disk.inventory
+        disk.replay = Task { [weak self, weak disk] in
+            let paths = await FileWatcher.missedDirectories(in: inventory)
+            guard !Task.isCancelled, let self, let disk, disks[disk.identity] === disk else { return }
+            disk.replay = nil
+            if let paths {
+                disk.enqueue(IndexUpkeep.worthRefreshing(paths, own: self.paths.ownPath))
+            } else {
+                disk.wantsReconciliation = true
+            }
+            if disk.wantsReconciliation || !disk.pending.isEmpty {
+                scheduleRefresh(for: disk.identity)
+            }
+        }
+    }
+
+    func memoryPressureChanged(_ level: MemoryMonitor.Level) {
+        underMemoryPressure = level != .normal
+        for disk in disks.values {
+            if underMemoryPressure {
+                disk.refreshTask?.cancel()
+                disk.refreshTask = nil
+                disk.childIndex = nil
+                if let token = disk.token {
+                    disk.wantsReconciliation = true
+                    token.cancel()
+                    disk.token = nil
+                }
+            } else if disk.wantsReconciliation || !disk.pending.isEmpty {
+                scheduleRefresh(for: disk.identity)
+            }
+        }
     }
 
     private func scheduleRefresh(for identity: VolumeIdentity) {
-        guard let disk = disks[identity], disk.refreshTask == nil else { return }
+        guard !underMemoryPressure else { return }
+        guard let disk = disks[identity], disk.refreshTask == nil, disk.token == nil,
+              disk.replay == nil || disk.wantsReconciliation else { return }
         let wait = IndexUpkeep.debounce(forEntries: disk.inventory.count)
         disk.refreshTask = Task { [weak self] in
-            try? await Task.sleep(for: wait)
+            do { try await Task.sleep(for: wait) } catch { return }
+            guard !Task.isCancelled else { return }
             await self?.applyPendingChanges(for: identity)
         }
     }
@@ -60,7 +102,20 @@ extension Agent {
     func applyPendingChanges(for identity: VolumeIdentity) async {
         guard let disk = disks[identity] else { return }
         disk.refreshTask = nil
+        guard !underMemoryPressure, disk.token == nil else { return }
+        defer {
+            if disks[identity] === disk && (disk.wantsReconciliation || !disk.pending.isEmpty) {
+                scheduleRefresh(for: identity)
+            }
+        }
+        if disk.wantsReconciliation {
+            disk.wantsReconciliation = false
+            disk.pending.removeAll()
+            await reconcile(identity)
+            return
+        }
         let paths = disk.pending
+        disk.pending = []
         guard !paths.isEmpty else { return }
 
         noteRefresh()
@@ -75,15 +130,13 @@ extension Agent {
             token: token,
             previousCheck: disk.lastCheckedAt
         )
-        // Somebody claimed this disk while the refresh ran — a reconciliation,
-        // or the disk being let go. Their answer is the newer one, and these
-        // paths stay queued for whoever is holding it now.
-        guard disk.token === token, !token.isCancelled else { return }
+        guard disk.token === token, !token.isCancelled else {
+            if disks[identity] === disk { disk.enqueue(paths) }
+            return
+        }
         disk.token = nil
-
-        // Only what was actually applied leaves the queue; anything that
-        // arrived while this ran is still waiting.
-        disk.pending.subtract(paths)
+        let coverageChanged = disk.inventory.unreadable != refreshed.inventory.unreadable
+            || disk.inventory.stoppedEarly != refreshed.inventory.stoppedEarly
         disk.inventory = refreshed.inventory
         // Kept rather than dropped: the next burst of changes then walks down
         // a map that is already current instead of rebuilding one, which is
@@ -91,7 +144,7 @@ extension Agent {
         // with the disk rather than with what changed.
         disk.childIndex = refreshed.children
         disk.lastCheckedAt = Date()
-        guard !refreshed.outcome.isEmpty else { return }
+        guard !refreshed.outcome.isEmpty || coverageChanged else { return }
         await save(disk)
     }
 
@@ -99,6 +152,8 @@ extension Agent {
     /// describing what happened.
     private func reconcile(_ identity: VolumeIdentity) async {
         guard let disk = disks[identity], disk.isMounted else { return }
+        disk.replay?.cancel()
+        disk.replay = nil
         let token = ScanToken()
         disk.token?.cancel()
         disk.token = token
@@ -133,11 +188,20 @@ extension Agent {
         // question as how old the file is. Starting an agent a moment after
         // the app saved an index would otherwise leave it unable to write for
         // a minute, with changes it had already read sitting in memory.
-        if !force, let last = disk.indexSavedAt,
-           Date().timeIntervalSince(last) < IndexUpkeep.indexSaveInterval {
-            return
+        if !force, let last = disk.indexSavedAt {
+            let delay = IndexUpkeep.indexSaveInterval - Date().timeIntervalSince(last)
+            if delay > 0 {
+                scheduleSave(disk, after: delay)
+                return
+            }
         }
-        guard await AgentWork.saveIndex(disk.inventory, to: disk.indexFile) else { return }
+        disk.saveTask?.cancel()
+        disk.saveTask = nil
+        let revision = disk.inventory.revision
+        guard let pending = await AgentWork.prepareIndex(disk.inventory, to: disk.indexFile),
+              disks[disk.identity] === disk, revision == disk.inventory.revision,
+              disk.indexWrittenAt == modificationDate(of: disk.indexFile),
+              (try? pending.commit()) != nil else { return }
         disk.indexSavedAt = Date()
         disk.indexWrittenAt = modificationDate(of: disk.indexFile) ?? Date()
         noteIndexWrite()
@@ -145,5 +209,17 @@ extension Agent {
         // been written to, so it is awake and the answer is worth having.
         disk.readCapacity()
         writeStatus()
+    }
+
+    /// The last burst in a busy minute still reaches the app if nothing
+    /// further happens. One delayed write, no repeating timer.
+    private func scheduleSave(_ disk: WatchedDisk, after delay: TimeInterval) {
+        guard disk.saveTask == nil else { return }
+        disk.saveTask = Task { [weak self, weak disk] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, let disk, !Task.isCancelled, self.disks[disk.identity] === disk else { return }
+            disk.saveTask = nil
+            await self.save(disk, force: true)
+        }
     }
 }

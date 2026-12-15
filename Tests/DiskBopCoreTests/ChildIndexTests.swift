@@ -241,3 +241,86 @@ struct ChildIndexTests {
         #expect(carried?.accounts(for: grown) == true)
     }
 }
+
+@Suite("What the patched map is allowed to hold")
+struct ChildIndexPatchSizeTests {
+
+    private func tree(folders: Int, childrenEach: Int) -> Inventory {
+        let storage = InventoryStorage()
+        storage.appendRoot(name: "Patch")
+        var identifier: UInt64 = 1
+
+        func batch(under node: Int32, names: [String], directories: Bool) -> [Int32] {
+            var batch = DirectoryBatch(
+                node: node,
+                insidePackage: false,
+                handle: nil,
+                nameBytes: [],
+                entries: [],
+                errorCode: 0
+            )
+            for name in names {
+                let offset = UInt32(batch.nameBytes.count)
+                batch.nameBytes.append(contentsOf: name.utf8)
+                identifier += 1
+                batch.entries.append(ScannedEntry(
+                    nameOffset: offset,
+                    nameLength: UInt16(name.utf8.count),
+                    flags: directories ? Inventory.Flags.directory.rawValue : 0,
+                    kind: 0,
+                    fileID: identifier,
+                    logicalSize: 4_096,
+                    allocatedSize: 4_096,
+                    modified: 0
+                ))
+            }
+            return storage.append(batch)
+        }
+
+        let tops = batch(under: 0, names: (0..<folders).map { "wide-\($0)" }, directories: true)
+        for (index, folder) in tops.enumerated() {
+            _ = batch(
+                under: folder,
+                names: (0..<childrenEach).map { "file-\(index)-\($0).dat" },
+                directories: false
+            )
+        }
+        return storage.finish(root: URL(filePath: "/patch"), deviceID: 1)
+    }
+
+    /// A row is the folder's whole child list, so patching a handful of wide
+    /// folders holds megabytes while the row count says almost nothing has
+    /// happened. A running app was found with 2,415 rows and 157 MB of them.
+    @Test("a few wide folders ask for a rebuild long before the row count does")
+    func wideFoldersAreCountedByWhatTheyHold() {
+        let inventory = tree(folders: 40, childrenEach: 5_000)
+        var index = ChildIndex(inventory)
+        var wanted = index.wantsRebuild
+        #expect(!wanted)
+
+        // Fifteen rows. Under the old limit that is nothing at all; between
+        // them they hold seventy-five thousand node numbers.
+        var appended = Int32(inventory.count)
+        for folder in 1...15 {
+            index.add(appended, to: Int32(folder))
+            appended += 1
+        }
+        wanted = index.wantsRebuild
+        #expect(wanted, "fifteen rows holding a third of the map is worth rebuilding")
+    }
+
+    /// And the everyday case still carries, which is the whole reason the map
+    /// is patched rather than rebuilt.
+    @Test("a narrow folder gaining a file does not")
+    func ordinaryPatchesStillCarry() {
+        let inventory = tree(folders: 400, childrenEach: 20)
+        var index = ChildIndex(inventory)
+        var appended = Int32(inventory.count)
+        for folder in 1...20 {
+            index.add(appended, to: Int32(folder))
+            appended += 1
+        }
+        let wanted = index.wantsRebuild
+        #expect(!wanted)
+    }
+}

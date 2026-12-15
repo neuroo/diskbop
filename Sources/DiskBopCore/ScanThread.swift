@@ -7,7 +7,7 @@ import Foundation
 
 /// Runs blocking index work on a thread of its own.
 ///
-/// **Not `Task.detached`.** The scanner blocks all the way down: the assembler
+/// Not `Task.detached`. The scanner blocks all the way down: the assembler
 /// waits on the workers and the workers wait on the filesystem, so handing a
 /// scan to the cooperative pool parks one of Swift concurrency's few threads
 /// for the length of it and starves everything else in the process.

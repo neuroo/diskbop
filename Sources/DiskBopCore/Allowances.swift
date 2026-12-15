@@ -60,6 +60,10 @@ public enum Allowances {
         children: ChildIndex
     ) -> [Reading] {
         let unreadable = Set(inventory.unreadable.map(\.node))
+        // A walk that stopped at the entry limit ends the tree wherever it got
+        // to, so *every* folder total in it is a floor — not only the ones
+        // with an unreadable folder under them.
+        let truncated = inventory.stoppedEarly
         return allowances.map { path, limit in
             guard let node = children.node(for: path, in: inventory) else {
                 return Reading(path: path, limit: limit, used: nil, isPartial: false, node: nil)
@@ -70,7 +74,9 @@ public enum Allowances {
                 path: path,
                 limit: limit,
                 used: inventory.allocatedSize[index],
-                isPartial: flags.contains(.incompleteSubtree) || unreadable.contains(node),
+                isPartial: truncated
+                    || flags.contains(.incompleteSubtree)
+                    || unreadable.contains(node),
                 node: node
             )
         }

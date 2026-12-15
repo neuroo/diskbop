@@ -89,6 +89,11 @@ final class Settings {
         didSet { defaults.set(keepsHistory, forKey: Key.keepsHistory) }
     }
 
+    /// Works on the first reading, even without history or access to files.
+    var notifiesWhenLow: Bool {
+        didSet { defaults.set(notifiesWhenLow, forKey: Key.notifiesWhenLow) }
+    }
+
     /// One notification, when a disk enters "filling fast". Off until asked
     /// for, and permission is requested then rather than at launch.
     var notifiesWhenFillingFast: Bool {
@@ -123,6 +128,7 @@ final class Settings {
         static let defaultSort = "defaultSort"
         static let keepsIndexes = "keepsIndexesForDisconnectedDisks"
         static let keepsHistory = "keepsHistory"
+        static let notifiesWhenLow = "notifiesWhenLow"
         static let notifiesWhenFillingFast = "notifiesWhenFillingFast"
         static let keepsIndexingWhileClosed = "keepsIndexingWhileClosed"
     }
@@ -131,11 +137,8 @@ final class Settings {
 
     /// A settings store of its own, for tests and previews.
     ///
-    /// In memory, and deliberately. This used to be `UserDefaults(suiteName:)`
-    /// with a fresh UUID — unique so that tests could not see each other's
-    /// settings, which was the right instinct and the wrong mechanism: a suite
-    /// is a file, the first `set` writes it into `~/Library/Preferences`, and
-    /// nothing ever took it away again. One machine had 822 of them.
+    /// In memory, because a `UserDefaults` suite is a file: one per call would
+    /// be left in `~/Library/Preferences` by every run.
     static func temporary() -> Settings {
         Settings(defaults: InMemoryDefaults())
     }
@@ -155,6 +158,7 @@ final class Settings {
             Key.defaultSort: FileQuery.Sort.largestFirst.rawValue,
             Key.keepsIndexes: true,
             Key.keepsHistory: true,
+            Key.notifiesWhenLow: false,
             Key.notifiesWhenFillingFast: false,
             Key.keepsIndexingWhileClosed: false,
         ])
@@ -171,6 +175,7 @@ final class Settings {
         ) ?? .largestFirst
         keepsIndexesForDisconnectedDisks = defaults.bool(forKey: Key.keepsIndexes)
         keepsHistory = defaults.bool(forKey: Key.keepsHistory)
+        notifiesWhenLow = defaults.bool(forKey: Key.notifiesWhenLow)
         notifiesWhenFillingFast = defaults.bool(forKey: Key.notifiesWhenFillingFast)
         keepsIndexingWhileClosed = defaults.bool(forKey: Key.keepsIndexingWhileClosed)
     }

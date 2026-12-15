@@ -19,10 +19,13 @@ final class WatchedDisk {
     let identity: VolumeIdentity
     let name: String
     let mediaKind: MediaKind
+    var maximumEntries: Int
     /// The authorised folder, and the security scope that keeps it readable.
     /// Released when the disk is let go of: leaving scopes open indefinitely
     /// leaks kernel resources.
     let root: URL
+    let bookmark: Data
+    let watchID = UUID()
     private var isScopeOpen: Bool
 
     let indexFile: URL
@@ -37,6 +40,15 @@ final class WatchedDisk {
 
     /// Changed directories waiting for the debounce to run out.
     var pending: Set<String> = []
+    var wantsReconciliation = false
+
+    func enqueue(_ paths: some Sequence<String>) {
+        guard !wantsReconciliation else { return }
+        if !IndexUpkeep.enqueue(paths, into: &pending) { wantsReconciliation = true }
+    }
+
+    var replay: Task<Void, Never>?
+    var saveTask: Task<Void, Never>?
     var refreshTask: Task<Void, Never>?
 
     /// When the index file on disk was last written, by anybody. What tells
@@ -49,11 +61,14 @@ final class WatchedDisk {
     var capacity: CapacityReading?
 
     init?(record: DiskRecord, indexFile: URL, inventory: Inventory) {
-        guard let bookmark = record.bookmark,
-              let root = Self.resolve(bookmark) else { return nil }
+        guard record.isKeptCurrentInBackground, let bookmark = record.bookmark,
+              let root = Self.resolve(bookmark),
+              root.standardizedFileURL.path == inventory.root.standardizedFileURL.path else { return nil }
+        self.bookmark = bookmark
         self.identity = record.identity
         self.name = record.name
         self.mediaKind = record.mediaKind
+        self.maximumEntries = record.maximumEntries ?? ScanOptions().maximumEntries
         self.root = root
         self.isScopeOpen = root.startAccessingSecurityScopedResource()
         self.indexFile = indexFile
@@ -73,6 +88,10 @@ final class WatchedDisk {
     }
 
     func release() {
+        replay?.cancel()
+        replay = nil
+        saveTask?.cancel()
+        saveTask = nil
         token?.cancel()
         token = nil
         refreshTask?.cancel()
@@ -106,7 +125,11 @@ final class WatchedDisk {
     /// yields to whatever the person at the Mac is doing.
     var scanOptions: ScanOptions {
         var options = ScanOptions.recommended(for: mediaKind)
+        options.maximumEntries = maximumEntries
         options.isPassive = true
+        options.isBackgroundAgent = true
+        options.recordsChanges = false
+        options.workerCount = min(2, options.workerCount)
         return options
     }
 
@@ -140,13 +163,13 @@ final class WatchedDisk {
         var isStale = false
         if let url = try? URL(
             resolvingBookmarkData: data,
-            options: .withSecurityScope,
+            options: [.withSecurityScope, .withoutUI, .withoutMounting],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         ) { return url }
         return try? URL(
             resolvingBookmarkData: data,
-            options: [],
+            options: [.withoutUI, .withoutMounting],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         )

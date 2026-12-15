@@ -3,12 +3,9 @@
 //  DiskBopCore
 //
 
-/// What an index says it has and has not seen.
-///
-/// **Coverage is never overstated** is one of the invariants, and keeping it
-/// true across a *refresh* is what this is for: permission to read a folder
-/// can be taken away, or given back, between one refresh and the next, and
-/// neither of those is a file being created or deleted.
+/// What an index says it has and has not seen, kept true across a refresh:
+/// permission to read a folder can be taken away or given back between one and
+/// the next, and neither is a file being created or deleted.
 extension Inventory {
 
     /// Records that a directory could not be read, so every total above it is
@@ -40,11 +37,24 @@ extension Inventory {
     mutating func markReadable(_ node: Int) {
         guard flags(of: node).contains(.unreadable) else { return }
         flags[node] &= ~Flags.unreadable.rawValue
-        unreadable.removeAll { $0.node == Int32(node) }
-        var current = Int(parent[node])
-        while current >= 0 {
-            flags[current] &= ~Flags.incompleteSubtree.rawValue
-            current = Int(parent[current])
+        repairCoverage()
+    }
+
+    /// Clear the old trails before marking surviving holes. Otherwise a
+    /// still-marked sibling can stop propagation short of a shared ancestor.
+    mutating func repairCoverage() {
+        guard !unreadable.isEmpty else { return }
+        for hole in unreadable {
+            var current = Int(parent[Int(hole.node)])
+            while current >= 0, flags[current] & Flags.incompleteSubtree.rawValue != 0 {
+                flags[current] &= ~Flags.incompleteSubtree.rawValue
+                current = Int(parent[current])
+            }
+        }
+        let previous = unreadable
+        unreadable = previous.filter { hole in
+            let bits = flags[Int(hole.node)]
+            return bits & Flags.removed.rawValue == 0 && bits & Flags.unreadable.rawValue != 0
         }
         for hole in unreadable { markIncomplete(above: Int(hole.node)) }
     }

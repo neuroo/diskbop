@@ -21,10 +21,15 @@ extension AppModel {
     // MARK: - Watching
 
     func setWatching(_ watching: Bool, for disk: Disk) {
+        guard !disk.isMap, !disk.isEjecting, !disk.volume.isTemporaryImage else { return }
+        let wasWatching = disk.isWatching
         disk.isWatching = watching
         if watching {
             startWatching(disk)
-            if disk.inventory == nil, disk.accessURL != nil { Task { await scan(disk) } }
+            if !wasWatching {
+                queueReconciliation(for: disk)
+                if disk.volume.isMounted { Task { await refreshCapacity(of: disk) } }
+            }
         } else {
             stopFileUpdates(for: disk)
         }
@@ -33,19 +38,32 @@ extension AppModel {
     }
 
     func setFileUpdatesPaused(_ paused: Bool, for disk: Disk) {
+        guard !disk.isMap, !disk.isEjecting, !disk.volume.isTemporaryImage,
+              disk.arePausedFileUpdates != paused else { return }
         disk.arePausedFileUpdates = paused
         if paused {
             stopFileUpdates(for: disk)
-        } else {
+        } else if disk.isWatching {
             startWatching(disk)
+            queueReconciliation(for: disk)
         }
+        saveRecords()
     }
 
     /// Stops what is running and what is about to run. Cancelling the scan
     /// without dropping the debounce left a refresh to fire a moment after the
     /// user switched updates off, and rewrite the index they had just paused.
     func stopFileUpdates(for disk: Disk) {
+        disk.replay?.cancel()
+        disk.replay = nil
+        disk.watchID = UUID()
         disk.scanToken?.cancel()
+        disk.scanToken = nil
+        disk.isPassiveScan = false
+        disk.phase = nil
+        disk.wantsReconciliation = false
+        disk.waitingForMemory = false
+        disk.pendingBatch = []
         disk.watcher?.stop()
         disk.watcher = nil
         pendingChanges[disk.identity] = nil
@@ -56,12 +74,21 @@ extension AppModel {
     func startWatching(_ disk: Disk) {
         // The background agent already has this one. Two watchers on one tree
         // do the work twice and write over each other's answers.
-        guard !isAgentKeeping(disk) else { return }
+        guard !disk.isEjecting, !disk.isMap, disk.isWatching, !isAgentKeeping(disk) else { return }
         guard disk.watcher == nil, !disk.arePausedFileUpdates,
               let root = disk.accessURL, disk.volume.isMounted else { return }
         let identity = disk.identity
+        let owner = disk.watchID
         disk.watcher = FileWatcher(paths: [root.path(percentEncoded: false)]) { [weak self] changes in
-            Task { @MainActor [weak self] in self?.absorb(changes, for: identity) }
+            Task { @MainActor [weak self] in
+                guard let self, self.disks.first(where: { $0.identity == identity })?.watchID == owner else {
+                    return
+                }
+                self.absorb(changes, for: identity)
+            }
+        }
+        if disk.watcher == nil {
+            disk.failure = "File updates couldn’t start. You can still rescan this folder."
         }
     }
 
@@ -69,16 +96,13 @@ extension AppModel {
     /// archive unpacking, a build running — becomes one refresh of the folders
     /// involved rather than one per file.
     func absorb(_ changes: FileChanges, for identity: VolumeIdentity) {
-        guard let disk = disks.first(where: { $0.identity == identity }), disk.inventory != nil else {
-            return
-        }
+        guard let disk = disks.first(where: { $0.identity == identity }),
+              !disk.isEjecting, disk.isWatching, !disk.arePausedFileUpdates, disk.volume.isMounted,
+              disk.accessURL != nil, !isAgentKeeping(disk) else { return }
+        guard !disk.wantsReconciliation else { return }
         if changes.needsFullReconciliation {
-            // The events no longer describe what happened, so patching would
-            // be a guess. The whole authorised scope is read again.
             pendingChanges[identity] = nil
-            refreshTasks[identity]?.cancel()
-            refreshTasks[identity] = nil
-            Task { await scan(disk) }
+            queueReconciliation(for: disk)
             return
         }
         // DiskBop's own writes are not news.
@@ -90,10 +114,12 @@ extension AppModel {
         // which saves the index again. Left in, this rewrites a 273 MB file
         // every few seconds, forever, and it is the one failure the watching
         // design has to rule out by construction rather than by tuning.
-        let ours = changes.directories.filter { !isOurs($0) }
-        guard !ours.isEmpty else { return }
-        pendingChanges[identity, default: []].formUnion(ours)
-        scheduleRefresh(for: identity)
+        let own = AppSupport.ownPath
+        let paths = changes.directories.lazy.filter { !IndexUpkeep.isOwnWrite($0, under: own) }
+        enqueue(paths, for: disk)
+        if disk.scanToken == nil, disk.wantsReconciliation || pendingChanges[identity]?.isEmpty == false {
+            scheduleRefresh(for: identity)
+        }
     }
 
     /// Whether a changed path is something DiskBop itself wrote.
@@ -107,39 +133,51 @@ extension AppModel {
         IndexUpkeep.debounce(forEntries: disk.inventory?.count ?? 0)
     }
 
+    func queueReconciliation(for disk: Disk) {
+        guard disk.isWatching, !disk.arePausedFileUpdates, disk.accessURL != nil,
+              disk.volume.isMounted, !isAgentKeeping(disk) else { return }
+        disk.wantsReconciliation = true
+        if disk.scanToken == nil { scheduleRefresh(for: disk.identity) }
+    }
+
+    private func drain(_ disk: Disk) {
+        let pending = disk.inventory != nil && pendingChanges[disk.identity]?.isEmpty == false
+        if disk.wantsReconciliation || pending { scheduleRefresh(for: disk.identity) }
+    }
+
     func scheduleRefresh(for identity: VolumeIdentity) {
-        guard refreshTasks[identity] == nil else { return }
+        guard !underMemoryPressure, refreshTasks[identity] == nil else { return }
         let wait = disks.first { $0.identity == identity }.map(debounce) ?? .milliseconds(400)
         refreshTasks[identity] = Task { [weak self] in
-            try? await Task.sleep(for: wait)
+            do { try await Task.sleep(for: wait) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.refreshTasks[identity] = nil
             await self?.applyPendingChanges(for: identity)
         }
     }
 
-    func applyPendingChanges(for identity: VolumeIdentity) async {
-        refreshTasks[identity] = nil
-        guard let disk = disks.first(where: { $0.identity == identity }),
-              let inventory = disk.inventory,
-              let paths = pendingChanges[identity], !paths.isEmpty else { return }
+    func applyPendingChanges(for identity: VolumeIdentity, initiatedByUser: Bool = false) async {
+        guard !underMemoryPressure || initiatedByUser else { return }
+        refreshTasks.removeValue(forKey: identity)?.cancel()
+        guard let disk = disks.first(where: { $0.identity == identity }), disk.phase == nil,
+              !disk.isEjecting, disk.scanToken == nil, !disk.isMap,
+              disk.volume.isMounted, disk.accessURL != nil else { return }
+        if disk.wantsReconciliation {
+            disk.wantsReconciliation = false
+            guard disk.isWatching, !disk.arePausedFileUpdates, !isAgentKeeping(disk) else { return }
+            await scan(disk, passive: true)
+            return
+        }
+        guard let inventory = disk.inventory,
+              let paths = pendingChanges.removeValue(forKey: identity), !paths.isEmpty else { return }
 
-        // A full scan is in flight and is about to replace the whole index.
-        // Racing it would throw one of the two answers away — and taking the
-        // disk's token from under it used to leave the scan unable to finish,
-        // so the card said "Updating files…" until the app was relaunched.
-        //
-        // The changes simply wait, queued, and the scan drains them when it
-        // finishes. They are deliberately *not* rescheduled here: asking again
-        // in 400 ms, over and over, for as long as a scan of a large disk
-        // takes, is a poll loop — the one thing an app that sits in the menu
-        // bar all day must not do.
-        guard disk.phase == nil else { return }
-
+        // Claim the batch before suspending. A second event for the very same
+        // directory during I/O must end up in the next batch.
+        disk.pendingBatch = paths
         let token = ScanToken()
-        disk.scanToken?.cancel()
         disk.scanToken = token
-        // Nobody asked for this one, so it runs under everything that anyone
-        // did ask for.
-        let options = scanOptions(for: disk, passive: true)
+        defer { if disk.scanToken == nil { drain(disk) } }
+        let options = scanOptions(for: disk, passive: !initiatedByUser)
         let previousCheck = disk.lastCheckedAt
         let refreshed = await ScanService.refresh(
             inventory,
@@ -149,52 +187,58 @@ extension AppModel {
             token: token,
             previousCheck: previousCheck
         )
-        let outcome = refreshed.outcome
-
-        // Someone claimed the disk while this ran. Their answer is the newer
-        // one, and these paths stay queued for whoever is holding it now.
+        if disk.scanToken === token, !token.isCancelled, !refreshed.outcome.changes.isEmpty {
+            await loadChangesIfNeeded(on: disk)
+        }
         guard disk.scanToken === token else { return }
         disk.scanToken = nil
+        disk.pendingBatch = []
         guard !token.isCancelled else { return }
-
-        // Only what was actually applied leaves the queue; anything that
-        // arrived while this ran is still waiting.
-        pendingChanges[identity]?.subtract(paths)
-        if pendingChanges[identity]?.isEmpty == true { pendingChanges[identity] = nil }
-
-        let here = disk.inventory.map { $0.path(of: Int(query.scope)) }
-        // The index and the map that walks down it are set together, always:
-        // a map is a set of node numbers, and one left behind from the index's
-        // previous state is how a folder comes to list somebody else's
-        // children.
-        //
-        // Kept rather than dropped, because it is the map the refresh already
-        // walked down with, patched as it appended. Dropping it charged every
-        // refresh for a walk of the whole disk — twenty-five milliseconds a
-        // time on three million entries — to answer a question the refresh had
-        // just answered for itself. It comes back nil only when the refresh
-        // renumbered the index, and then nothing short of a rebuild is true.
-        disk.inventory = refreshed.inventory
-        disk.childIndex = refreshed.children
-        leaveSiftIfRenumbered(disk)
-        if !outcome.isEmpty {
-            disk.twins = nil
-            disk.filesUpdatedAt = Date()
-            if selectedDisk === disk {
-                restoreLocation(here, in: disk)
-                runQuery()
-            }
-            closeTheGap(for: disk)
-            record(outcome.changes, for: disk)
-            // Only the media files that actually changed are asked about, one
-            // at a time. Nothing runs when nothing changes.
-            let changedPaths = outcome.changes.map(\.path)
-            Task { await refreshMedia(for: disk, changed: changedPaths) }
-            noteActivity(outcome.folderDeltas, for: disk)
-            checkAllowances(for: disk)
-            captureSnapshotIfNeeded(for: disk)
-            await saveIndex(for: disk)
+        guard disk.inventory?.revision == inventory.revision else {
+            enqueue(paths, for: disk)
+            return
         }
+        await apply(refreshed, replacing: inventory, on: disk)
+    }
+
+    private func apply(_ refreshed: RefreshedIndex, replacing inventory: Inventory, on disk: Disk) async {
+        let outcome = refreshed.outcome
+        let here = currentFolderPath(on: disk)
+        let coverageChanged = inventory.isCompletelyCovered != refreshed.inventory.isCompletelyCovered
+            || inventory.unreadable != refreshed.inventory.unreadable
+            || inventory.stoppedEarly != refreshed.inventory.stoppedEarly
+        if outcome.isEmpty && !coverageChanged {
+            disk.lastCheckedAt = Date()
+            if disk.replay == nil && pendingChanges[disk.identity]?.isEmpty != false {
+                disk.loadedSnapshot = nil
+                disk.loadedAt = nil
+            }
+            return
+        }
+        disk.inventory = refreshed.inventory
+        disk.stoppedAtEntryLimit = refreshed.inventory.stoppedEarly
+        disk.childIndex = refreshed.children
+        prepareTools(for: disk)
+        leaveSiftIfRenumbered(disk)
+        disk.twins = nil
+        // The report is a list of files as they were. Something has moved,
+        // so it may be offering one that is now in the Trash.
+        disk.duplicatesOutOfDate = true
+        disk.filesUpdatedAt = Date()
+        if selectedDisk === disk {
+            restoreLocation(here, in: disk)
+            runQuery()
+        }
+        closeTheGap(for: disk)
+        record(outcome.changes, for: disk)
+        // Only the media files that actually changed are asked about, one
+        // at a time. Nothing runs when nothing changes.
+        if outcome.addedSubtree { disk.mediaUpdatedAt = Date() }
+        Task { await refreshMedia(for: disk, changes: outcome.changes) }
+        noteActivity(outcome.folderDeltas, for: disk)
+        checkAllowances(for: disk)
+        captureSnapshotIfNeeded(for: disk)
+        await saveIndex(for: disk)
         await refreshCapacity(of: disk)
     }
 
@@ -220,12 +264,13 @@ extension AppModel {
     }
 
     func toggleFocusedInReview() {
-        guard let node = focusedNode, let inventory = selectedDisk?.inventory else { return }
+        guard tab != .tools, let node = focusedNode, results.nodes.contains(node),
+              let inventory = selectedDisk?.inventory else { return }
         review.toggle(node: node, in: inventory)
     }
 
     func trashFocused() {
-        guard let node = focusedNode else { return }
+        guard tab != .tools, let node = focusedNode, results.nodes.contains(node) else { return }
         requestTrash([node])
     }
 
@@ -249,32 +294,33 @@ extension AppModel {
     /// What to say about a row that turns up elsewhere, or `nil`. Costs
     /// nothing until the tables exist, so an ordinary list never pays for it.
     func twinPhrase(for node: Int32) -> String? {
-        guard let disk = selectedDisk, disk.twins != nil, let inventory = disk.inventory else {
+        guard let disk = selectedDisk, disk.twins != nil, let inventory = disk.inventory,
+              node > 0, Int(node) < inventory.count else {
             return nil
         }
-        let sightings = twinIndex.sightings(of: Int(node), in: inventory, on: disk.identity)
-        // Where the other copy is, when it is on this disk: the last two
-        // components, which is what someone recognises.
-        let here = sightings.first { $0.disk == disk.identity }
-        let folder = here.map { sighting -> String in
-            let parent = Int(inventory.parent[Int(sighting.node)])
-            guard parent > 0 else { return disk.volume.name }
-            return inventory.path(of: parent)
-                .split(separator: "/").suffix(2).joined(separator: "/")
-        }
-        return Twins.phrase(for: sightings, on: disk.identity, folder: folder)
+        return ReviewCheck(
+            inventory: inventory,
+            children: disk.childIndex,
+            identity: disk.identity,
+            name: disk.volume.name,
+            twins: twinIndex
+        ).twinPhrase(for: node)
     }
 
     /// Builds the tables the Elsewhere filter needs, off the main thread.
     func prepareTwins() async {
         for disk in disks where disk.twins == nil {
             guard let inventory = disk.inventory else { continue }
-            disk.twins = await ScanService.twinTable(
+            let scope = disk.scopeID
+            let table = await ScanService.twinTable(
                 of: inventory,
                 disk: disk.identity,
                 diskName: disk.volume.name,
                 lastSeen: disk.volume.isMounted ? nil : disk.lastSeen
             )
+            guard !Task.isCancelled, disk.inventory?.revision == inventory.revision,
+                  disk.scopeID == scope else { continue }
+            disk.twins = table
         }
     }
 
@@ -282,8 +328,7 @@ extension AppModel {
     /// place it was is the useful thing left to offer.
     func reveal(parentOf record: FileChange) {
         guard let disk = selectedDisk, let inventory = disk.inventory else { return }
-        let index = disk.childIndex ?? ChildIndex(inventory)
-        disk.childIndex = index
+        let index = childIndex(for: disk)
         let parentPath = URL(filePath: record.path)
             .deletingLastPathComponent()
             .path(percentEncoded: false)
@@ -310,40 +355,8 @@ extension AppModel {
         disk.lastCheckedAt = Date()
         guard settings.keepsHistory, !changes.isEmpty else { return }
         let trimmed = disk.changeLog.append(contentsOf: changes)
-        guard !disk.volume.isEncrypted else { return }
-        let log = disk.changeLog
-        let identity = disk.identity
-        // Through the writer, so two refreshes close together cannot have an
-        // append land inside a rewrite.
-        Task.detached(priority: .background) {
-            await HistoryWriter.shared.append(
-                changes, to: log, trimmed: trimmed, for: identity
-            )
-        }
-    }
-
-    /// Works out what changed while DiskBop was not running, once, from the
-    /// index as it was loaded against the index as it is after the first
-    /// reconciliation.
-    ///
-    /// Cleared as soon as it is computed: the window it describes has passed,
-    /// and a second refresh is DiskBop watching, not DiskBop away.
-    func closeTheGap(for disk: Disk) {
-        guard let before = disk.loadedSnapshot, let inventory = disk.inventory else { return }
-        disk.loadedSnapshot = nil
-        let diff = InventoryDiff(from: before, to: inventory)
-        guard !diff.changes.isEmpty else {
-            disk.loadedAt = nil
-            return
-        }
-        disk.gap = GapReport(
-            from: disk.loadedAt ?? before.takenAt,
-            to: Date(),
-            changes: Array(diff.changes.prefix(50)),
-            bytesAdded: diff.bytesAdded,
-            bytesRemoved: diff.bytesRemoved
-        )
-        disk.loadedAt = nil
+        guard !disk.volume.isEncrypted, !disk.volume.isTemporaryImage else { return }
+        HistoryWriter.append(changes, to: disk.changeLog, trimmed: trimmed, for: disk.identity)
     }
 
     /// Puts us back in the folder we were in.
@@ -367,78 +380,126 @@ extension AppModel {
             query.scope = 0
             return
         }
-        let index = disk.childIndex ?? ChildIndex(inventory)
-        disk.childIndex = index
-        guard let node = index.node(for: path, in: inventory),
-              InventoryQuery.isNavigable(node, in: inventory) else {
-            query.scope = 0
-            return
+        let index = childIndex(for: disk)
+        var remaining = path[...]
+        while !remaining.isEmpty {
+            if let node = index.node(for: String(remaining), in: inventory),
+               InventoryQuery.isNavigable(node, in: inventory) {
+                query.scope = node
+                return
+            }
+            guard let slash = remaining.lastIndex(of: "/") else { break }
+            remaining = remaining[..<slash]
         }
-        query.scope = node
+        query.scope = 0
+    }
+
+    func currentFolderPath(on disk: Disk) -> String? {
+        guard selectedDisk === disk, let index = disk.inventory, query.scope > 0,
+              Int(query.scope) < index.count else { return nil }
+        return index.path(of: Int(query.scope))
     }
 
     // MARK: - Scanning
 
-    func scan(_ disk: Disk) async {
-        guard let root = disk.accessURL, disk.volume.isMounted else { return }
+    func scan(_ disk: Disk, passive: Bool = false) async {
+        guard !disk.isEjecting, !disk.isMap, let root = disk.accessURL, disk.volume.isMounted else { return }
+        if underMemoryPressure {
+            disk.waitingForMemory = true
+            if passive { disk.wantsReconciliation = true }
+            return
+        }
+        disk.waitingForMemory = false
+        if passive && (disk.scanToken != nil || !disk.isWatching || disk.arePausedFileUpdates) { return }
+        preserveInterruptedBatch(on: disk)
+        disk.replay?.cancel()
+        disk.replay = nil
         disk.scanToken?.cancel()
         let token = ScanToken()
         disk.scanToken = token
-        disk.phase = .reading(entries: 0, directory: root.lastPathComponent)
+        disk.wantsReconciliation = false
+        disk.isPassiveScan = passive
+        disk.phase = passive ? .catchingUp : .reading(entries: 0, directory: root.lastPathComponent)
+        defer {
+            if disk.scanToken === token {
+                disk.scanToken = nil
+                disk.phase = nil
+                disk.isPassiveScan = false
+                drain(disk)
+            }
+        }
         disk.beginScan()
         disk.failure = nil
 
         let identity = disk.identity
-        let options = scanOptions(for: disk)
-        let outcome = await ScanService.scan(root: root, options: options, token: token) { progress in
+        startWatching(disk)
+        let options = scanOptions(for: disk, passive: passive)
+        let outcome = await ScanService.scan(
+            root: root,
+            options: options,
+            token: token
+        ) { [weak self] event in
             Task { @MainActor [weak self] in
-                guard let disk = self?.disks.first(where: { $0.identity == identity }),
-                      disk.scanToken === token else { return }
-                disk.phase = .reading(
-                    entries: progress.entries,
-                    directory: progress.currentDirectory
-                )
-                disk.noteProgress(entries: progress.entries)
+                self?.updateProgress(event, for: identity, token: token)
             }
         }
-
-        // Another scan took the disk while this one ran; it owns `phase` now.
         guard disk.scanToken === token else { return }
-        if case .success(let result) = outcome, result.isUsable {
-            disk.endScan(entries: result.inventory.count)
-        }
-        disk.phase = nil
-        disk.scanToken = nil
         switch outcome {
         case .success(let result):
             guard result.isUsable else { return }
-            // A disk larger than the limit in Settings is indexed as far as
-            // the limit and said to be partial. Throwing it away instead left
-            // somebody with an empty window, no error, and a settings screen
-            // promising the scan would "stop and say so".
-            disk.stoppedAtEntryLimit = result.reachedEntryLimit
-            disk.inventory = result.inventory
-            leaveSiftIfRenumbered(disk)
-            closeTheGap(for: disk)
-            disk.childIndex = await ScanService.childIndex(of: result.inventory)
-            disk.twins = nil
-            disk.filesUpdatedAt = Date()
-            review.clear()
-            // Node numbers all moved, so wherever we were is gone with them.
-            if selectedDisk === disk { query.scope = 0 }
-            runQuery()
-            startWatching(disk)
-            captureSnapshotIfNeeded(for: disk)
+            let children = await ScanService.childIndex(of: result.inventory)
+            guard disk.scanToken === token, !token.isCancelled || result.reachedEntryLimit else { return }
+            install(result, children: children, on: disk, passive: passive)
             await saveIndex(for: disk, force: true)
         case .failure(let failure):
             disk.failure = failure.isPermissionDenied
                 ? "DiskBop couldn't open this folder. Choose it again to allow access."
                 : "Couldn't read this folder: \(failure.reason)."
-            disk.accessURL = failure.isPermissionDenied ? nil : disk.accessURL
+            if failure.isPermissionDenied {
+                stopFileUpdates(for: disk)
+                disk.grant?.release()
+                disk.grant = nil
+                disk.accessURL = nil
+            }
         }
+        guard disk.scanToken === token else { return }
         await refreshCapacity(of: disk)
+    }
 
-        // Anything that changed while the scan was running waited for it.
-        if pendingChanges[identity]?.isEmpty == false { scheduleRefresh(for: identity) }
+    private func updateProgress(_ event: ScanProgress, for identity: VolumeIdentity, token: ScanToken) {
+        guard let disk = disks.first(where: { $0.identity == identity }),
+              disk.scanToken === token, disk.phase != nil else { return }
+        if !disk.isPassiveScan {
+            disk.phase = .reading(entries: event.entries, directory: event.currentDirectory)
+        }
+        disk.noteProgress(entries: event.entries)
+    }
+
+    private func install(_ result: ScanResult, children: ChildIndex, on disk: Disk, passive: Bool) {
+        disk.endScan(entries: result.inventory.count)
+        let here = currentFolderPath(on: disk)
+        // A disk larger than the limit in Settings is indexed as far as
+        // the limit and said to be partial. Throwing it away instead left
+        // somebody with an empty window, no error, and a settings screen
+        // promising the scan would "stop and say so".
+        disk.stoppedAtEntryLimit = result.reachedEntryLimit
+        disk.inventory = result.inventory
+        disk.childIndex = children
+        prepareTools(for: disk)
+        leaveSiftIfRenumbered(disk)
+        closeTheGap(for: disk)
+        disk.twins = nil
+        disk.duplicatesOutOfDate = true
+        disk.filesUpdatedAt = Date()
+        disk.lastCheckedAt = disk.filesUpdatedAt
+        if selectedDisk === disk {
+            focusedNode = nil
+            cancelPendingTrash()
+            if !passive { review.clear() }
+            restoreLocation(here, in: disk)
+            runQuery()
+        }
+        disk.phase = nil
+        captureSnapshotIfNeeded(for: disk)
     }
 }

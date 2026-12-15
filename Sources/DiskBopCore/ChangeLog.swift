@@ -95,7 +95,7 @@ public struct ChangeLog: Sendable, Equatable {
 
     /// Adds what a refresh saw, and says whether anything old had to go.
     ///
-    /// The answer matters: a log that only grew can be **appended** to on
+    /// The answer matters: a log that only grew can be appended to on
     /// disk, and one that lost its head has to be written out again. Rewriting
     /// it every time is what this returns a value to avoid — at two hundred
     /// thousand records the file is 25 MB, and a busy disk produces changes

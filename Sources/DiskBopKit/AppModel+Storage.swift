@@ -17,7 +17,7 @@ extension AppModel {
         guard let url = AppSupport.disksFile() else { return [:] }
         // Read through the same reader the agent uses, so the two can never
         // disagree about what is in the file.
-        let records = DiskRecord.read(from: url)
+        let records = DiskRecord.read(from: url).filter { !$0.identity.rawValue.hasPrefix("map:") }
         return Dictionary(records.map { ($0.identity, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
@@ -64,7 +64,7 @@ extension AppModel {
 
     /// Writes `disks.json`, but only when it would say something different.
     ///
-    /// **This is the same failure class as the 273 MB index loop**, arrived at
+    /// This is the same failure class as the 273 MB index loop, arrived at
     /// from the other end: the file is small, so nobody thought about how
     /// often it was written — and it is written on every refresh and every
     /// capacity reading. It sits in the folder launchd watches, so each of
@@ -77,7 +77,12 @@ extension AppModel {
         // Set both, or the dates decode as something else entirely next launch.
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(disks.map(DiskRecord.init)) else { return }
+        let saved = disks.filter { !$0.isMap && !$0.volume.isTemporaryImage }.map { disk in
+            var record = DiskRecord(disk)
+            record.maximumEntries = settings.maximumEntries
+            return record
+        }
+        guard let data = try? encoder.encode(saved) else { return }
         lastWrittenRecords = Self.write(data, to: url, ifDifferentFrom: lastWrittenRecords)
     }
 
@@ -110,89 +115,145 @@ extension AppModel {
     /// job is to make the *next launch* fast, so rewriting hundreds of
     /// megabytes on every burst of changes buys nothing and costs real writes.
     func saveIndex(for disk: Disk, force: Bool = false) async {
-        guard !disk.volume.isEncrypted,
-              let inventory = disk.inventory,
+        guard !disk.volume.isTemporaryImage, !disk.volume.isEncrypted, !disk.isMap, disk.volume.isMounted,
+              let inventory = disk.inventory, disk.includes(inventory),
+              !isAgentKeeping(disk),
               let url = AppSupport.indexFile(for: disk.identity.rawValue) else { return }
         if !force, let last = disk.indexSavedAt,
            Date().timeIntervalSince(last) < IndexUpkeep.indexSaveInterval {
             return
         }
-        disk.indexSavedAt = Date()
-        // Behind the throttle, not in front of it. `filesUpdatedAt` moves on
-        // every refresh that finds anything, so writing the records first made
-        // `disks.json` a per-burst write however little it had to say — and
-        // that file is the one launchd watches. The card's "updated 2 minutes
-        // ago" does not need saving more often than the index it describes.
-        saveRecords()
-        await ScanService.saveIndex(inventory, to: url)
+        let scope = disk.scopeID
+        guard let pending = await ScanService.prepareIndex(inventory, to: url),
+              disk.scopeID == scope, disk.volume.isMounted, !disk.volume.isEncrypted,
+              !isAgentKeeping(disk), disk.inventory?.revision == inventory.revision else { return }
+        do {
+            try pending.commit()
+            disk.indexSavedAt = Date()
+            disk.lastSavedRevision = inventory.revision
+            saveRecords()
+        } catch {
+            disk.failure = "The index couldn’t be saved. You can still browse this scan."
+        }
     }
 
-    /// Writes every index worth writing, here, before the process goes.
+    /// Writes every index worth writing, on the calling thread, before the
+    /// process goes.
     ///
-    /// `applicationWillTerminate` used to start a `Task` per disk and return.
-    /// The process exits at the end of that function, so those tasks were
-    /// almost never run and the save that exists to make the next launch fast
-    /// was, in practice, not happening. This writes on the calling thread —
-    /// `ScanService.saveIndex` hops to another one and waits on a continuation
-    /// nobody will be alive to resume.
+    /// Not through `ScanService.prepareIndex`: it hops to another thread and
+    /// waits on a continuation nobody will be alive to resume, and
+    /// `applicationWillTerminate` returning is the end of the process.
     ///
-    /// **Disks the agent is keeping are skipped.** Its copy has been kept
-    /// current while the window was closed, so it is the newer one; writing
-    /// ours over it means the agent adopts our older view of the disk at its
-    /// next wake and quietly loses everything that changed in between.
+    /// Disks the agent is keeping are skipped. Its copy was kept current while
+    /// the window was closed, so writing ours over it means the agent adopts
+    /// our older view at its next wake.
     func saveIndexesNow() {
         saveRecords()
         for disk in disks {
-            guard !disk.volume.isEncrypted,
-                  let inventory = disk.inventory,
-                  !agent.isKeeping(disk.identity),
+            guard !disk.volume.isTemporaryImage, !disk.isMap, !disk.volume.isEncrypted,
+                  disk.volume.isMounted,
+                  let inventory = disk.inventory, disk.includes(inventory),
+                  disk.lastSavedRevision != inventory.revision, !agent.isKeeping(disk.identity),
                   let url = AppSupport.indexFile(for: disk.identity.rawValue) else { continue }
-            try? InventorySnapshot.write(inventory, to: url)
+            guard (try? InventorySnapshot.write(inventory, to: url)) != nil else { continue }
             disk.indexSavedAt = Date()
+            disk.lastSavedRevision = inventory.revision
         }
     }
 
     /// Brings back what each disk remembered: its capacity log, and from it
     /// the weather, so a card is not blank for five minutes after launch.
-    func restoreHistory() {
-        for disk in disks where !disk.volume.isEncrypted {
-            // The week of file-level changes, so "what disappeared" survives a
-            // relaunch rather than starting empty every morning.
-            if disk.changeLog.isEmpty {
-                disk.changeLog = HistoryStore.loadChangeLog(for: disk.identity)
-            }
-            guard disk.capacityLog.isEmpty else { continue }
-            let log = HistoryStore.loadCapacityLog(for: disk.identity)
-            guard !log.isEmpty else { continue }
-            disk.capacityLog = log
+    func restoreHistory() async {
+        for disk in disks where !disk.volume.isEncrypted && !disk.isMap && settings.keepsHistory {
+            guard !disk.volume.isTemporaryImage else { continue }
+            guard !disk.hasLoadedHistory else { continue }
+            let token = disk.historyLoadID
+            let history = await Self.previousHistory(disk.identity)
+            guard !Task.isCancelled, !disk.volume.isEncrypted, token == disk.historyLoadID,
+                  settings.keepsHistory, disks.contains(where: { $0 === disk }) else { continue }
+            disk.hasLoadedHistory = true
+            if disk.lastSnapshotDay == nil { disk.lastSnapshotDay = history.latest }
+            guard disk.capacityLog.isEmpty, !history.capacity.isEmpty else { continue }
+            disk.capacityLog = history.capacity
             let forecast = Weather.forecast(
-                from: log, now: Date(), isLow: disk.capacity?.isLow ?? false
+                from: history.capacity, now: Date(), isLow: disk.capacity?.isLow ?? false
             )
-            // Shown straight away rather than made to earn three readings:
-            // this is what was on screen when the app last ran.
             disk.weatherTracker = WeatherTracker(shown: forecast)
         }
     }
 
+    private struct StoredHistory: Sendable {
+        let capacity: CapacityLog
+        let latest: Date?
+    }
+
+    nonisolated private static func previousHistory(
+        _ identity: VolumeIdentity
+    ) async -> StoredHistory {
+        let capacity = HistoryStore.loadCapacityLog(for: identity)
+        return StoredHistory(capacity: capacity, latest: HistoryStore.snapshotDays(for: identity).first)
+    }
+
+    /// The week of changes can contain two million paths. Only the history
+    /// views or the first incremental write need it. Share that first read
+    /// across simultaneous consumers and invalidate it on scope changes.
+    func loadChangesIfNeeded(on disk: Disk) async {
+        guard settings.keepsHistory, !disk.isMap, !disk.volume.isEncrypted, !disk.volume.isTemporaryImage,
+              !disk.hasLoadedChanges, disks.contains(where: { $0 === disk }) else { return }
+        guard disk.changeLog.isEmpty else {
+            disk.hasLoadedChanges = true
+            return
+        }
+        let owner = disk.historyLoadID
+        let identity = disk.identity
+        let pending = disk.changeReader ?? Task.detached(priority: .utility) {
+            var changes = await HistoryWriter.readChanges(for: identity)
+            changes.trim(now: Date())
+            return changes
+        }
+        disk.changeReader = pending
+        let changes = await pending.value
+        guard owner == disk.historyLoadID, !disk.hasLoadedChanges else { return }
+        disk.changeReader = nil
+        guard settings.keepsHistory, !disk.volume.isEncrypted, !pending.isCancelled,
+              disks.contains(where: { $0 === disk }) else { return }
+        disk.hasLoadedChanges = true
+        if disk.changeLog.isEmpty, !changes.isEmpty { disk.changeLog = changes }
+    }
+
+    func applyDisconnectedStoragePreference() {
+        guard !settings.keepsIndexesForDisconnectedDisks else { return }
+        for disk in disks where !disk.isMap && !disk.volume.isMounted { release(disk) }
+        runQuery()
+    }
+
     func restoreIndexes() async {
-        for disk in disks where disk.inventory == nil && !disk.volume.isEncrypted {
-            guard let url = AppSupport.indexFile(for: disk.identity.rawValue),
-                  FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
-                  let inventory = await ScanService.loadIndex(from: url) else { continue }
-            disk.inventory = inventory
-            // Kept until the first reconciliation, which is what turns it into
-            // "changed while DiskBop wasn't running".
+        for disk in disks where !disk.isMap && disk.inventory == nil && !disk.volume.isEncrypted {
+            guard !disk.volume.isTemporaryImage else { continue }
+            let scope = disk.scopeID
+            let mounted = disk.volume.isMounted
+            guard mounted ? disk.accessURL != nil : settings.keepsIndexesForDisconnectedDisks,
+                  let url = AppSupport.indexFile(for: disk.identity.rawValue),
+                  let inventory = await ScanService.loadIndex(from: url),
+                  !mounted || disk.includes(inventory) else { continue }
             let written = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
                 .contentModificationDate
-            disk.loadedSnapshot = DirectorySnapshot(of: inventory, takenAt: written ?? Date())
+            async let baseline = ScanService.snapshot(of: inventory, at: written ?? Date())
+            let children = await ScanService.childIndex(of: inventory)
+            let snapshot = await baseline
+            guard !Task.isCancelled, disk.inventory == nil, !disk.volume.isEncrypted, disk.scopeID == scope,
+                  disk.volume.isMounted == mounted, mounted || settings.keepsIndexesForDisconnectedDisks,
+                  disks.contains(where: { $0 === disk }) else { continue }
+            disk.inventory = inventory
+            disk.childIndex = children
+            prepareTools(for: disk)
+            disk.loadedSnapshot = snapshot
             disk.loadedAt = written
-            // And what Spotlight told us about its photos last time, so the
-            // Reel opens with dates taken rather than asking again.
-            loadMediaTable(for: disk)
-            if disk.isWatching, disk.volume.isMounted, disk.accessURL != nil {
-                startWatching(disk)
-            }
+            disk.lastSavedRevision = inventory.revision
+            disk.stoppedAtEntryLimit = inventory.stoppedEarly
+            disk.filesUpdatedAt = written ?? disk.filesUpdatedAt
+            if selectedDisk === disk { runQuery() }
+            await loadMediaTable(for: disk)
         }
-        runQuery()
     }
 }

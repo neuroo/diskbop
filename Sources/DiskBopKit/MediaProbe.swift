@@ -17,21 +17,32 @@ import DiskBopCore
 /// not — so the answer comes from the device, not from where it is plugged in.
 enum MediaProbe {
 
-    /// `unknown` for anything that cannot be resolved, which is treated
-    /// conservatively rather than optimistically.
-    static func kind(ofVolumeAt url: URL) -> MediaKind {
+    struct Device {
+        let kind: MediaKind
+        var isDiskImage = false
+    }
+
+    /// The medium can be the SSD hosting the DMG. Device model distinguishes
+    /// the mounted image even when it reports the same medium as that SSD.
+    static func device(at url: URL) -> Device {
         guard let session = DASessionCreate(kCFAllocatorDefault),
               let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
               let description = DADiskCopyDescription(disk) as? [String: Any] else {
-            return .unknown
+            return Device(kind: .unknown)
         }
         if description[kDADiskDescriptionVolumeNetworkKey as String] as? Bool == true {
-            return .network
+            return Device(kind: .network)
         }
-        guard let bsdName = description[kDADiskDescriptionMediaBSDNameKey as String] as? String else {
-            return .unknown
+        let name = description[kDADiskDescriptionMediaBSDNameKey as String] as? String
+        let image = isDiskImage(description)
+        return Device(kind: name.map(kind(ofDeviceNamed:)) ?? .unknown, isDiskImage: image)
+    }
+
+    static func isDiskImage(_ description: [String: Any]) -> Bool {
+        guard let model = description[kDADiskDescriptionDeviceModelKey as String] as? String else {
+            return false
         }
-        return kind(ofDeviceNamed: bsdName)
+        return model.trimmingCharacters(in: .whitespacesAndNewlines) == "Disk Image"
     }
 
     static func kind(ofDeviceNamed bsdName: String) -> MediaKind {

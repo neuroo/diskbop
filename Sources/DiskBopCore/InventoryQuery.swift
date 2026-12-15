@@ -8,7 +8,7 @@ import Foundation
 /// Runs a `FileQuery` over an `Inventory`.
 ///
 /// One pass over the columns the filter actually reads, holding only the best
-/// `limit` results in a small heap rather than sorting everything that matched.
+/// `limit` results in a bounded buffer rather than sorting everything that matched.
 /// A million entries touch about 18 MB of memory that way instead of sorting a
 /// million-element array, which is what keeps changing a filter instant.
 ///
@@ -23,66 +23,125 @@ public enum InventoryQuery {
         now: Date = Date(),
         calendar: Calendar = .current,
         twins: Twins.Index? = nil,
-        disk: VolumeIdentity? = nil
+        disk: VolumeIdentity? = nil,
+        children: ChildIndex? = nil,
+        after: Int32? = nil
     ) -> QueryResults {
-        guard !inventory.isEmpty else { return .none }
+        part(
+            query,
+            on: inventory,
+            limit: limit,
+            now: now,
+            calendar: calendar,
+            twins: twins,
+            disk: disk,
+            children: children,
+            after: after,
+            range: nil
+        )
+    }
+
+    static func part(
+        _ query: FileQuery,
+        on inventory: Inventory,
+        limit: Int = 500,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        twins: Twins.Index? = nil,
+        disk: VolumeIdentity? = nil,
+        children: ChildIndex? = nil,
+        after: Int32? = nil,
+        range: Range<Int>? = nil
+    ) -> QueryResults {
+        guard isNavigable(query.scope, in: inventory) else { return .none }
         let started = DispatchTime.now()
 
-        let predicate = Predicate(query, now: now, calendar: calendar)
+        let predicate = InventoryPredicate(query, now: now, calendar: calendar)
         let scope = Int(query.scope)
         let needle = SearchNeedle(query.searchText)
 
-        var heap = BoundedHeap(limit: limit, sort: query.sort)
+        var page = TopEntries(limit: limit, sort: query.sort)
+        page.start(after: after, in: inventory)
         var belowFloor = 0
         var matchCount = 0
         var matchedLogical: Int64 = 0
         var matchedAllocated: Int64 = 0
 
-        // The columns are bound once for the whole search. Reaching them
-        // through `Inventory` per node is a trip through a struct to a buffer
-        // that has not moved, and a search of five drawer disks makes five
-        // million of them: 14.7 ms became 8.9.
         needle.bound { needle in
-        inventory.withColumns { columns in
-            for node in 1..<columns.count {
-                guard predicate.accepts(node, in: columns) else { continue }
-                if columns.allocatedSize[node] < predicate.floor {
-                    belowFloor += 1
-                    continue
+            inventory.withColumns { columns in
+                @inline(__always)
+                func visit(_ node: Int, checkScope: Bool) {
+                    guard predicate.accepts(node, in: columns) else { return }
+                    if columns.allocatedSize[node] < query.minimumBytes { return }
+                    // The name check before the scope walk: comparing a few bytes
+                    // rejects most entries outright, where establishing that a node
+                    // is inside a folder costs a walk up to the root.
+                    if !needle.isEmpty, !needle.matches(node, in: columns, inventory) { return }
+                    if checkScope, !isDescendant(node, of: scope, in: columns) { return }
+                    // Last, because it is the most expensive question to ask and the
+                    // cheap ones have already thrown most rows away.
+                    if query.elsewhere != .any {
+                        guard let twins, let disk,
+                              twins.matches(query.elsewhere, node: node, in: inventory, on: disk) else {
+                            return
+                        }
+                    }
+
+                    let size = columns.allocatedSize[node]
+                    if size < predicate.floor {
+                        belowFloor += 1
+                        return
+                    }
+                    matchCount += 1
+                    matchedLogical += columns.logicalSize[node]
+                    matchedAllocated += size
+                    page.offer(node: Int32(node), size: size, modified: columns.modified[node])
                 }
-                // The name check before the scope walk: comparing a few bytes
-                // rejects most entries outright, where establishing that a node
-                // is inside a folder costs a walk up to the root.
-                if !needle.isEmpty, !needle.matches(node, in: columns, inventory) { continue }
-                if scope > 0, !isDescendant(node, of: scope, in: columns) { continue }
-                // Last, because it is the most expensive question to ask and the
-                // cheap ones have already thrown most rows away.
-                if query.elsewhere != .any {
-                    guard let twins, let disk,
-                          twins.matches(query.elsewhere, node: node, in: inventory, on: disk) else {
-                        continue
+
+                // A scoped search follows the links already built for browsing.
+                // A whole-disk query remains a linear scan of packed columns.
+                if scope > 0, let children, children.accounts(for: inventory) {
+                    walk(query.scope, in: columns, children: children) { visit($0, checkScope: false) }
+                } else {
+                    for node in range ?? (1..<columns.count) {
+                        if node & 8191 == 0, Task.isCancelled { return }
+                        visit(node, checkScope: scope > 0)
                     }
                 }
-
-                let size = columns.allocatedSize[node]
-                matchCount += 1
-                matchedLogical += columns.logicalSize[node]
-                matchedAllocated += size
-                heap.offer(node: Int32(node), size: size, modified: columns.modified[node])
             }
         }
-        }
 
+        let shown = page.sorted()
         let elapsed = DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
         return QueryResults(
-            nodes: heap.sorted(),
+            nodes: shown,
             matchCount: matchCount,
             matchedLogical: matchedLogical,
             matchedAllocated: matchedAllocated,
-            hasMore: matchCount > heap.count,
+            hasMore: page.hasMore,
             hiddenBelowFloor: belowFloor,
+            separateLeaves: 0,
             duration: Double(elapsed) / 1e9
         )
+    }
+
+    static func walk(
+        _ scope: Int32, in columns: InventoryColumns, children: ChildIndex, visit: (Int) -> Void
+    ) {
+        var frontier = [scope]
+        while let folder = frontier.popLast() {
+            if Task.isCancelled { return }
+            for child in children.children(of: folder) {
+                let node = Int(child)
+                if node & 8191 == 0, Task.isCancelled { return }
+                let flags = Inventory.Flags(rawValue: columns.flags[node])
+                if flags.contains(.directory), !flags.contains(.package) {
+                    if !flags.contains(.removed) { frontier.append(child) }
+                } else {
+                    visit(node)
+                }
+            }
+        }
     }
 
     /// Walking up is cheaper than marking a subtree, and a tree is shallow.
@@ -90,6 +149,7 @@ public enum InventoryQuery {
         var current = node
         while current > 0 {
             if current == ancestor { return true }
+            if columns.flags[current] & Inventory.Flags.removed.rawValue != 0 { return false }
             current = Int(columns.parent[current])
         }
         return ancestor == 0
@@ -98,7 +158,7 @@ public enum InventoryQuery {
 
 /// Everything the filter asks of one entry, resolved once so the loop does
 /// arithmetic rather than interpretation.
-private struct Predicate {
+struct InventoryPredicate {
     /// Counted separately from the rest of the predicate, so the list can say
     /// how many items it left out for being small.
     let floor: Int64
@@ -123,7 +183,7 @@ private struct Predicate {
         // it is never offered separately.
         if flags.contains(.directory), !flags.contains(.package) { return false }
         if flags.contains(.insidePackage) || flags.contains(.symbolicLink) { return false }
-        if flags.contains(.hidden), !includeHidden { return false }
+        if !includeHidden, !flags.isDisjoint(with: .hiddenTree) { return false }
         if let kinds, kinds & (1 << UInt32(columns.kind[node])) == 0 { return false }
 
         let modified = columns.modified[node]
@@ -139,86 +199,13 @@ private struct Predicate {
     }
 }
 
-/// Keeps the best `limit` entries seen so far, and nothing else.
-private struct BoundedHeap {
-    /// The worst entry sits at the root, so the common case — an entry that
-    /// does not belong in the results — costs one comparison.
-    private struct Slot {
-        var node: Int32
-        var rank: Int64
-    }
-
-    private var slots: [Slot] = []
-    private let limit: Int
-    private let ascending: Bool
-
-    init(limit: Int, sort: FileQuery.Sort) {
-        self.limit = max(1, limit)
-        // Largest first wants the largest sizes, so the root holds the
-        // smallest. Oldest first wants the earliest dates, so the root holds
-        // the latest, and the rank is negated to reuse one comparison.
-        self.ascending = sort == .oldestFirst
-        slots.reserveCapacity(self.limit)
-    }
-
-    var count: Int { slots.count }
-
-    mutating func offer(node: Int32, size: Int64, modified: Int32) {
-        // Oldest first sorts by date, negated so one comparison serves both
-        // orders. A file with no date is not the oldest file — it is a file
-        // nobody can place — so it ranks below every dated one and appears at
-        // the end of the list rather than the top of it.
-        let rank: Int64
-        if ascending {
-            rank = modified == Inventory.unknownDate ? Int64.min : -Int64(modified)
-        } else {
-            rank = size
-        }
-        if slots.count < limit {
-            slots.append(Slot(node: node, rank: rank))
-            siftUp(from: slots.count - 1)
-        } else if rank > slots[0].rank {
-            slots[0] = Slot(node: node, rank: rank)
-            siftDown(from: 0)
-        }
-    }
-
-    func sorted() -> [Int32] {
-        slots.sorted { $0.rank > $1.rank }.map(\.node)
-    }
-
-    private mutating func siftUp(from start: Int) {
-        var child = start
-        while child > 0 {
-            let parent = (child - 1) / 2
-            guard slots[child].rank < slots[parent].rank else { break }
-            slots.swapAt(child, parent)
-            child = parent
-        }
-    }
-
-    private mutating func siftDown(from start: Int) {
-        var parent = start
-        while true {
-            let left = parent * 2 + 1
-            guard left < slots.count else { break }
-            let right = left + 1
-            var smallest = left
-            if right < slots.count, slots[right].rank < slots[left].rank { smallest = right }
-            guard slots[smallest].rank < slots[parent].rank else { break }
-            slots.swapAt(smallest, parent)
-            parent = smallest
-        }
-    }
-}
-
 /// Case-insensitive substring search over the packed names.
 ///
 /// The common case — an ASCII query — is matched against the raw bytes, so a
 /// search does not build a million `String`s to throw them away. A query with
 /// anything else in it falls back to proper Unicode comparison, which is
 /// slower and correct; typing "é" must find "Café".
-private struct SearchNeedle {
+struct SearchNeedle {
     private let bytes: [UInt8]
     private let text: String
     private let isASCII: Bool
@@ -236,7 +223,7 @@ private struct SearchNeedle {
     init(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         text = trimmed.lowercased()
-        isASCII = trimmed.allSatisfy(\.isASCII)
+        isASCII = text.utf8.allSatisfy { $0 < 128 }
         let needle = Array(text.utf8)
         bytes = needle
 
@@ -277,11 +264,17 @@ private struct SearchNeedle {
         /// has to build a `String` and fold it properly. The byte path, which
         /// is every search anybody actually types, never touches it.
         func matches(_ node: Int, in columns: InventoryColumns, _ inventory: Inventory) -> Bool {
-            guard isASCII else { return inventory.name(of: node).lowercased().contains(text) }
             let length = Int(columns.nameLength[node])
-            let wanted = needle.count
-            guard length >= wanted, let base = columns.nameBytes.baseAddress else { return false }
+            guard let base = columns.nameBytes.baseAddress else { return false }
             let name = base + Int(columns.nameOffset[node])
+            if !isASCII {
+                // A Unicode needle cannot match an all-ASCII lowercased name.
+                // Keep the full Unicode comparison for every possible match.
+                guard Self.hasNonASCII(name, length) else { return false }
+                return inventory.name(of: node).lowercased().contains(text)
+            }
+            let wanted = needle.count
+            guard length >= wanted else { return false }
 
             let last = wanted - 1
             var offset = 0
@@ -295,6 +288,21 @@ private struct SearchNeedle {
                     if index == wanted { return true }
                 }
                 offset += Int(skip[Int(tail)])
+            }
+            return false
+        }
+
+        private static func hasNonASCII(_ bytes: UnsafePointer<UInt8>, _ count: Int) -> Bool {
+            let buffer = UnsafeRawPointer(bytes)
+            var position = 0
+            while position + 8 <= count {
+                let word = buffer.loadUnaligned(fromByteOffset: position, as: UInt64.self)
+                if word & 0x8080_8080_8080_8080 != 0 { return true }
+                position += 8
+            }
+            while position < count {
+                if bytes[position] > 127 { return true }
+                position += 1
             }
             return false
         }
@@ -326,22 +334,34 @@ public extension InventoryQuery {
         in inventory: Inventory,
         children: ChildIndex,
         query: FileQuery,
-        limit: Int = 1000
+        limit: Int = 1000,
+        foldersOnly: Bool = false,
+        after: Int32? = nil
     ) -> QueryResults {
-        guard !inventory.isEmpty, folder >= 0, Int(folder) < inventory.count else { return .none }
+        guard isNavigable(folder, in: inventory), children.accounts(for: inventory) else { return .none }
         let started = DispatchTime.now()
 
-        var matched: [Int32] = []
+        var page = TopEntries(limit: limit, sort: query.sort)
+        page.start(after: after, in: inventory)
+        var matches = 0
+        var leaves = 0
         var allocated: Int64 = 0
         var logical: Int64 = 0
         var belowFloor = 0
         let needle = SearchNeedle(query.searchText)
         let floor = query.visibilityFloor
+        let limited = inventory.stoppedEarly
 
         needle.bound { needle in
         inventory.withColumns { columns in
             for child in children.children(of: folder) {
                 let node = Int(child)
+                if node & 8191 == 0, Task.isCancelled { break }
+                // A map that does not belong to this index is refused before
+                // it gets here, but the cost of being wrong about that once is
+                // a read off the end of a column rather than a wrong list, so
+                // it is checked here as well.
+                guard node > 0, node < columns.count else { continue }
                 let flags = Inventory.Flags(rawValue: columns.flags[node])
                 if flags.contains(.removed) { continue }
                 if flags.contains(.hidden), !query.includeHidden { continue }
@@ -349,42 +369,37 @@ public extension InventoryQuery {
                 // A folder is measured by what is inside it, so a folder full
                 // of small files is only hidden when the folder itself is
                 // small.
-                if columns.allocatedSize[node] < floor {
+                if columns.allocatedSize[node] < query.minimumBytes { continue }
+                // A skipped or unvisited folder has no reliable size.
+                // Keep it reachable even under the default display floor.
+                if columns.allocatedSize[node] < floor,
+                   !flags.contains(.directory)
+                    || (!limited && flags.isDisjoint(with: [.unreadable, .incompleteSubtree])) {
                     belowFloor += 1
                     continue
                 }
-                matched.append(child)
+                if foldersOnly && (!flags.contains(.directory) || flags.contains(.package)) {
+                    leaves += 1
+                    continue
+                }
+                matches += 1
+                page.offer(node: child, size: columns.allocatedSize[node], modified: columns.modified[node])
                 allocated += columns.allocatedSize[node]
                 logical += columns.logicalSize[node]
             }
         }
         }
 
-        // Sorted whole rather than through the bounded heap `run` uses: a
-        // folder's contents are what they are, and the count is the branching
-        // factor of someone's disk, not the size of it.
-        let ascending = query.sort == .oldestFirst
-        matched.sort { left, right in
-            let leftNode = Int(left), rightNode = Int(right)
-            if ascending {
-                let leftDate = inventory.modified[leftNode], rightDate = inventory.modified[rightNode]
-                // An unknown date is not the oldest date; it goes last.
-                if leftDate == Inventory.unknownDate { return false }
-                if rightDate == Inventory.unknownDate { return true }
-                return leftDate < rightDate
-            }
-            return inventory.allocatedSize[leftNode] > inventory.allocatedSize[rightNode]
-        }
-
-        let shown = Array(matched.prefix(limit))
+        let shown = page.sorted()
         let elapsed = DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
         return QueryResults(
             nodes: shown,
-            matchCount: matched.count,
+            matchCount: matches,
             matchedLogical: logical,
             matchedAllocated: allocated,
-            hasMore: matched.count > shown.count,
+            hasMore: page.hasMore,
             hiddenBelowFloor: belowFloor,
+            separateLeaves: leaves,
             duration: Double(elapsed) / 1e9
         )
     }
@@ -392,6 +407,7 @@ public extension InventoryQuery {
     /// Whether opening this row should go into it. A package is shown as one
     /// item and never entered.
     static func isNavigable(_ node: Int32, in inventory: Inventory) -> Bool {
+        guard node >= 0, Int(node) < inventory.count else { return false }
         let flags = inventory.flags(of: Int(node))
         return flags.contains(.directory)
             && !flags.contains(.package)

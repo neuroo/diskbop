@@ -44,10 +44,10 @@ struct MediaCell: View {
         }
         .frame(width: size, height: size)
         .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.surface)
+            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.surface)
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(
                     isChosen ? Palette.accent : Palette.cardEdge,
                     lineWidth: isChosen ? 2 : 1
@@ -57,7 +57,7 @@ struct MediaCell: View {
         .overlay(alignment: .bottomLeading) { duration }
         .overlay(alignment: .bottomTrailing) { sizeBadge }
         .overlay(alignment: .topTrailing) { badges }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         .onTapGesture(count: 2) { model.sift([node], on: disk, stacks: stack.map { [$0] } ?? []) }
         .onTapGesture { model.review.toggle(node: node, in: inventory) }
         .onHover { inside in
@@ -78,14 +78,7 @@ struct MediaCell: View {
         if model.canSift(disk) {
             Button("Open in Sift") { model.sift([node], on: disk, stacks: stack.map { [$0] } ?? []) }
         }
-        Button(isChosen ? "Remove from review" : "Add to review") {
-            model.review.toggle(node: node, in: inventory)
-        }
-        if !disk.isMap {
-            Button("Show in Finder") { TrashService.reveal(inventory.path(of: at)) }
-            Divider()
-            Button("Move to Trash") { model.requestTrash([node]) }
-        }
+        ItemCommands(actions: ItemActions(model, disk, inventory, node))
         Button("Info") { onInfo() }
     }
 
@@ -114,12 +107,11 @@ struct MediaCell: View {
     }
 
     private var chooser: some View {
-        Toggle("", isOn: Binding(
+        Toggle("Add to the review list", isOn: Binding(
             get: { isChosen },
             set: { _ in model.review.toggle(node: node, in: inventory) }
         ))
-        .toggleStyle(.checkbox)
-        .labelsHidden()
+        .toggleStyle(.tickBox)
         .padding(6)
         .opacity(isHovering || isChosen ? 1 : 0)
     }

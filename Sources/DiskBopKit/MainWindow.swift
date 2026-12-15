@@ -4,7 +4,6 @@
 //
 
 import SwiftUI
-import DiskBopCore
 
 struct MainWindow: View {
 
@@ -34,7 +33,7 @@ struct MainWindow: View {
             DrawerView(model: model)
         case .disk:
             if let disk = model.selectedDisk {
-                FilesView(model: model, disk: disk)
+                FilesView(model: model, disk: disk).id(disk.identity)
             } else {
                 // The disk was unplugged while its files were on screen.
                 DisksView(model: model)
@@ -49,51 +48,72 @@ private struct Sidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Mascot(size: 46)
-                Text("DiskBop")
-                    .font(.display(22, .bold))
-                    .foregroundStyle(Palette.ink)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 22)
-            .padding(.bottom, 20)
+            Text("DiskBop")
+                .font(.display(15))
+                .foregroundStyle(Palette.ink)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 18)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
                     SidebarItem(
-                        title: "Your disks",
+                        title: "Overview",
                         symbol: "externaldrive.connected.to.line.below",
                         isSelected: model.route == .disks,
                         detail: nil
                     ) { model.select(.disks) }
 
+                    if let disk = model.toolDisk {
+                        SidebarItem(
+                            title: "AI & coding",
+                            symbol: "chevron.left.forwardslash.chevron.right",
+                            isSelected: model.tab == .tools && model.selectedDisk != nil,
+                            detail: nil
+                        ) { model.showTools(on: disk) }
+                    }
+
                     if !model.drawerDisks.isEmpty {
                         SidebarItem(
-                            title: "The Drawer",
+                            title: "Disk library",
                             symbol: "archivebox",
                             isSelected: model.route == .drawer,
                             detail: "\(model.drawerDisks.count)"
                         ) { model.select(.drawer) }
                     }
 
+                    if !model.disks.isEmpty {
+                        Text("Locations")
+                            .font(.display(11))
+                            .foregroundStyle(Palette.inkFaint)
+                            .padding(.leading, 9)
+                            .padding(.top, 20)
+                            .padding(.bottom, 3)
+                    }
                     ForEach(model.disks) { disk in
-                        SidebarItem(
-                            title: disk.volume.name,
-                            symbol: symbol(for: disk),
-                            isSelected: model.route == .disk(disk.identity),
-                            detail: detail(for: disk)
-                        ) { model.select(.disk(disk.identity)) }
+                        HStack(spacing: 0) {
+                            diskItem(disk)
+                            EjectButton(model: model, disk: disk)
+                        }
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 8)
             }
 
             Spacer(minLength: 0)
-            footer
         }
-        .frame(width: 252)
+        .frame(width: 194)
         .background(Palette.sidebar)
+    }
+
+    private func diskItem(_ disk: Disk) -> some View {
+        SidebarItem(
+            title: disk.volume.name,
+            symbol: symbol(for: disk),
+            isSelected: model.route == .disk(disk.identity) && model.tab != .tools,
+            detail: nil
+        ) {
+            model.exploreDisk(disk)
+        }
     }
 
     private func symbol(for disk: Disk) -> String {
@@ -102,27 +122,6 @@ private struct Sidebar: View {
         case .disconnected: "externaldrive.badge.xmark"
         case .updating: "arrow.triangle.2.circlepath"
         default: disk.volume.connection == .internalDisk ? "internaldrive" : "externaldrive"
-        }
-    }
-
-    private func detail(for disk: Disk) -> String? {
-        guard let capacity = disk.capacity, disk.volume.isMounted else { return nil }
-        return ByteText.short(capacity.available)
-    }
-
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Divider().overlay(Palette.cardEdge)
-            HStack(spacing: 9) {
-                Image(systemName: "lock.shield")
-                    .foregroundStyle(Palette.accent)
-                // True, and worth saying: DiskBop has no network code at all.
-                Text("Private. On your Mac.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.inkSoft)
-            }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 18)
         }
     }
 }
@@ -141,7 +140,8 @@ private struct SidebarItem: View {
             HStack(spacing: 10) {
                 Image(systemName: symbol)
                     .font(.system(size: 13))
-                    .frame(width: 20)
+                    .frame(width: 18)
+                    .foregroundStyle(isSelected ? Palette.accent : Palette.inkSoft)
                 Text(title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                     .lineLimit(1)
@@ -153,13 +153,14 @@ private struct SidebarItem: View {
                         .foregroundStyle(Palette.inkFaint)
                 }
             }
-            .foregroundStyle(isSelected ? Palette.accent : Palette.ink)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .foregroundStyle(Palette.ink)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? Palette.accentSoft : (isHovering ? Palette.card.opacity(0.7) : .clear))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? Palette.ink.opacity(0.08)
+                        : (isHovering ? Palette.card.opacity(0.7) : .clear))
             }
             .contentShape(Rectangle())
         }

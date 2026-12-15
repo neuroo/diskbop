@@ -16,7 +16,7 @@ struct WeatherTests {
     private let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
 
     /// Readings every `every` hours over `days`, losing `perDay` a day and
-    /// **ending** at `endingAt` bytes free.
+    /// ending at `endingAt` bytes free.
     ///
     /// Ending rather than starting, because the forecast divides the *latest*
     /// reading by the slope: a disk observed falling 10 GiB a day has ten days

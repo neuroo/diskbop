@@ -14,14 +14,14 @@ import Foundation
 /// indexes the app will open next time, and says what it has in `status.json`
 /// so the app knows not to do the same work twice.
 ///
-/// **There is no timer here.** Everything it does begins with an FSEvents
+/// There is no timer here. Everything it does begins with an FSEvents
 /// notification — a watched disk changed, or the app rewrote `disks.json`.
 /// Whether it is running is answered by an exclusive `flock` it holds for its
 /// lifetime, which the kernel drops however the process ends, so nothing has
 /// to be written on a clock to keep saying so.
 ///
-/// It lives in a library rather than in the executable **so it can be driven
-/// from a test**: this is the part of DiskBop that runs for hours with nobody
+/// It lives in a library rather than in the executable so it can be driven
+/// from a test: this is the part of DiskBop that runs for hours with nobody
 /// looking at it, which makes it the part least able to afford being the part
 /// nobody checks. Deciding to end the process is deliberately not its job —
 /// `onFinished` is, and `main.swift` is what turns that into `exit`.
@@ -50,9 +50,12 @@ public final class Agent {
     /// Watches the app's own folder, for `disks.json` being rewritten and for
     /// an index somebody else replaced.
     private var ownWatcher: FileWatcher?
+    private var memoryMonitor: MemoryMonitor?
+    var underMemoryPressure = false
     /// When `disks.json` was last read, so an event about some other file in
     /// that folder costs one comparison rather than a decode.
     private var recordsReadAt: Date?
+    private var adoptions = 0
 
     /// Called when there is nothing left to keep current. `main.swift` makes
     /// this `exit`; a test makes it a flag it can look at.
@@ -85,6 +88,9 @@ public final class Agent {
         // trees and write over each other's indexes.
         guard let claim = AgentLock.Claim(at: paths.lockFile) else { return .alreadyRunning }
         self.claim = claim
+        memoryMonitor = MemoryMonitor { [weak self] level in
+            self?.memoryPressureChanged(level)
+        }
 
         await adopt()
         guard !disks.isEmpty else {
@@ -105,6 +111,8 @@ public final class Agent {
     /// unlocked the moment the claim goes, which already reads as "no agent",
     /// and removing it would race whoever is opening it.
     public func stop() {
+        memoryMonitor = nil
+        underMemoryPressure = false
         for disk in disks.values { disk.release() }
         disks.removeAll()
         ownWatcher?.stop()
@@ -128,19 +136,37 @@ public final class Agent {
     /// disks it has not got are taken up, disks the app no longer watches are
     /// let go.
     func adopt() async {
+        adoptions += 1
+        defer { adoptions -= 1 }
         recordsReadAt = modificationDate(of: paths.disksFile)
+        let stamp = recordsReadAt
         let records = DiskRecord.read(from: paths.disksFile)
             .filter(\.isKeptCurrentInBackground)
-        let wanted = Set(records.map(\.identity))
-
-        for (identity, disk) in disks where !wanted.contains(identity) || !disk.isMounted {
+        let wanted = Dictionary(records.map { ($0.identity, $0) }, uniquingKeysWith: { first, _ in first })
+        for (identity, disk) in disks {
+            let record = wanted[identity]
+            let limit = record?.maximumEntries ?? ScanOptions().maximumEntries
+            if record?.bookmark == disk.bookmark, disk.isMounted {
+                disk.maximumEntries = limit
+                continue
+            }
             disk.release()
             disks[identity] = nil
         }
         for record in records where disks[record.identity] == nil {
             guard let disk = await take(up: record) else { continue }
+            guard disks[record.identity] == nil, claim != nil, recordsReadAt == stamp else {
+                disk.release()
+                continue
+            }
             disks[record.identity] = disk
             watch(disk)
+            if disk.watcher == nil {
+                disk.release()
+                disks[record.identity] = nil
+            } else {
+                catchUpWhileAway(disk)
+            }
         }
     }
 
@@ -192,7 +218,7 @@ public final class Agent {
         // folder itself is the only one that can be about it.
         if changes.needsFullReconciliation || changes.directories.contains(paths.ownPath) {
             await adoptIfRecordsChanged()
-            if disks.isEmpty {
+            if disks.isEmpty, adoptions == 0 {
                 finish()
                 return
             }
@@ -219,13 +245,21 @@ public final class Agent {
         for disk in disks.values {
             guard let written = modificationDate(of: disk.indexFile),
                   let ours = disk.indexWrittenAt, written > ours,
-                  let inventory = await AgentWork.loadIndex(from: disk.indexFile) else { continue }
+                  let inventory = await AgentWork.loadIndex(from: disk.indexFile),
+                  disks[disk.identity] === disk, written == modificationDate(of: disk.indexFile),
+                  inventory.root.standardizedFileURL.path == disk.root.standardizedFileURL.path,
+                  disk.indexWrittenAt == ours else { continue }
+            disk.token?.cancel()
+            disk.token = nil
+            disk.saveTask?.cancel()
+            disk.saveTask = nil
             disk.inventory = inventory
             // Their numbering, not ours. `accounts(for:)` refuses a map from
             // another index now, but the map is worthless either way and
             // keeping it only invites the next person to trust it.
             disk.childIndex = nil
             disk.indexWrittenAt = written
+            catchUpWhileAway(disk)
             writeStatus()
         }
     }

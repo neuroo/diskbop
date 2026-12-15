@@ -14,13 +14,24 @@ struct FilesView: View {
     @State private var isReviewing = false
     /// The folder an allowance is being set for, by path.
     @State private var allowanceFor: String?
+    /// The app somebody asked what else belongs to.
+    @State private var leftoversFor: LeftoverScan.App?
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            if model.tab == .tools {
+                ToolHeader(model: model, disk: disk)
+            } else {
+                header
+            }
             Divider().overlay(Palette.cardEdge)
             if let notice {
                 Banner(text: notice)
+                Divider().overlay(Palette.cardEdge)
+            }
+            if disk.phase == nil, !disk.isMap, let index = disk.inventory,
+               disk.stoppedAtEntryLimit || !index.isCompletelyCovered {
+                CoverageBar(model: model, disk: disk)
                 Divider().overlay(Palette.cardEdge)
             }
             if !model.sift.nodes.isEmpty, let inventory = disk.inventory {
@@ -28,15 +39,28 @@ struct FilesView: View {
             } else {
                 body(for: model.tab)
             }
+            if !isReviewing, let outcome = model.lastOutcome {
+                Divider().overlay(Palette.cardEdge)
+                TrashFeedback(outcome: outcome) { model.lastOutcome = nil }
+            }
             if !model.review.isEmpty {
                 Divider().overlay(Palette.cardEdge)
                 reviewBar
             }
         }
-        // The file list sits on a plain surface, not the window's gradient:
-        // the soft buttons and filter pills are lavender, and lavender on
-        // lavender makes a control look like a label.
         .background(Palette.surface)
+        .onChange(of: disk.scopeID) {
+            allowanceFor = nil
+            leftoversFor = nil
+        }
+        .sheet(item: $leftoversFor) { app in
+            LeftoverSheet(
+                model: model,
+                disk: disk,
+                app: app,
+                isShowing: Binding(get: { true }, set: { if !$0 { leftoversFor = nil } })
+            )
+        }
         .modifier(DiskSheets(
             model: model,
             disk: disk,
@@ -49,6 +73,9 @@ struct FilesView: View {
     /// for itself. Results are kept and stay visible; what changes is that
     /// they are labelled as what they are.
     private var notice: String? {
+        if disk.waitingForMemory {
+            return "File updates are on hold while your Mac is low on memory."
+        }
         if let failure = disk.failure { return failure }
         if let banner = disk.mapAgeBanner { return banner }
         switch disk.state {
@@ -57,7 +84,7 @@ struct FilesView: View {
                 ? "This disk is disconnected."
                 : "This disk was disconnected. These results are from when it was last connected."
         case .locked:
-            return "This disk is locked. Unlock it in Disk Utility to look through it."
+            return nil
         case .map:
             return nil
         case .paused where disk.inventory != nil:
@@ -70,48 +97,47 @@ struct FilesView: View {
     // MARK: - Header
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
-                DriveArtwork(shape: .init(disk.volume), width: 64)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(disk.volume.name)
-                        .font(.display(24, .bold))
-                        .foregroundStyle(Palette.ink)
-                    Text(summary)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Palette.inkSoft)
-                    if let speedometer = disk.speedometer {
-                        Text(speedometer)
-                            .font(.system(size: 11))
-                            .monospacedDigit()
-                            .foregroundStyle(Palette.accent)
-                            .accessibilityLabel("Scan speed: \(speedometer)")
-                    }
-                    if let provenance = disk.mapSubtitle {
-                        Text(provenance)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Palette.inkFaint)
-                    }
-                    if let scope = disk.scopeNote {
-                        Text(scope)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Palette.inkFaint)
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Text(disk.volume.name).font(.display(18)).foregroundStyle(Palette.ink).lineLimit(1)
+                if disk.volume.isMounted, !disk.isMap, disk.inventory != nil, !disk.hasDiskAccess {
+                    Button("Explore disk…") { model.requestAccess(for: disk, wholeDisk: true) }
+                        .buttonStyle(.link)
+                        .help("Choose the disk itself to include folders outside the current scan")
+                        .disabled(model.isTrashing || model.offloadRun != nil || disk.isEjecting)
                 }
-                Spacer()
-                DiskControls(model: model, disk: disk)
+                if let capacity = disk.capacity {
+                    let free = ByteText.short(capacity.available)
+                    Text(disk.isMap ? "\(free) free when saved" :
+                            disk.volume.isMounted ? "\(free) free" : "\(free) free at last check")
+                        .foregroundStyle(Palette.inkSoft)
+                }
+                Spacer(minLength: 0)
+                if disk.state != .locked {
+                    DiskControls(model: model, disk: disk).fixedSize()
+                }
+            }
+            if model.query.scope != 0 || disk.inventory == nil, let note = statusLine {
+                Text(note).font(.system(size: 12)).foregroundStyle(Palette.inkSoft)
             }
             // Controls for a list that does not exist yet are just furniture.
-            if let inventory = disk.inventory {
+            if disk.state != .locked, let inventory = disk.inventory {
                 HStack(spacing: 12) {
-                    Breadcrumbs(model: model, inventory: inventory)
+                    if model.query.scope == 0 {
+                        if let note = statusLine {
+                            Text(note).font(.system(size: 12)).foregroundStyle(Palette.inkSoft)
+                        }
+                        Spacer(minLength: 0)
+                    } else {
+                        Breadcrumbs(model: model, inventory: inventory)
+                    }
                     TabPicker(
                         model: model,
                         // A map has no history to compare with and no files on
                         // this Mac to read, so it offers neither screen.
                         tabs: disk.isMap
                             ? AppModel.DiskTab.allCases.filter {
-                                $0 != .changes && $0 != .duplicates
+                                $0 != .changes && $0 != .duplicates && $0 != .tools
                             }
                             : AppModel.DiskTab.allCases
                     )
@@ -121,15 +147,20 @@ struct FilesView: View {
                 }
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 18)
-        .background {
-            LinearGradient(
-                colors: [Palette.windowTop.opacity(0.7), Palette.windowBottom.opacity(0.35)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(Palette.surface)
+    }
+
+    private var statusLine: String? {
+        let indexed = model.tab == .space && model.query.scope == 0 ? disk.inventory.flatMap {
+            $0.isEmpty ? nil : "\(ByteText.short($0.allocatedSize[0])) indexed"
+        } : nil
+        let scope = disk.stoppedAtEntryLimit || disk.inventory?.isCompletelyCovered == false
+            ? disk.scopeLabel : disk.scopeNote
+        let details = [disk.mapSubtitle, scope, indexed, disk.speedometer,
+                       model.tab == .files ? summary : nil].compactMap { $0 }
+        return details.isEmpty ? nil : details.joined(separator: "  ·  ")
     }
 
     /// Two separate figures, labelled separately, because they answer
@@ -137,6 +168,7 @@ struct FilesView: View {
     /// disk has. Selecting files does not change the second one.
     private var summary: String {
         guard disk.inventory != nil else { return "No files checked yet." }
+        if model.isQuerying { return "Searching the index…" }
         let count = model.results.matchCount
         let size = ByteText.short(model.results.matchedAllocated)
         // Browsing and searching are answering different questions, and saying
@@ -150,57 +182,75 @@ struct FilesView: View {
         } else {
             head = "\(Count.items(count)), \(size)"
         }
-        guard let capacity = disk.capacity else { return head }
-        guard !disk.isMap else {
-            return "\(head) · \(ByteText.short(capacity.available)) free when the map was saved"
-        }
-        return "\(head) · \(ByteText.short(capacity.available)) available on the disk"
+        return head
     }
 
     // MARK: - Content
 
-    /// The three screens a disk has. They share a location, so opening a
-    /// folder in one and switching shows that folder in the others.
+    /// The screens a disk has. They share a location, so opening a folder in
+    /// one and switching shows that folder in the others.
     @ViewBuilder
     private func body(for tab: AppModel.DiskTab) -> some View {
+        // The index is what every screen but Files needs, so it is asked for
+        // once here rather than in seven branches.
+        if disk.state == .locked {
+            EmptyState(
+                title: "\(disk.volume.name) is locked",
+                detail: "Select the disk in Disk Utility and choose Mount. Enter your password there. "
+                    + "DiskBop will update when the disk is available.",
+                symbol: "lock"
+            ) {
+                Button("Open Disk Utility") { openDiskUtility() }.buttonStyle(.bopFilled)
+            }
+        } else if tab == .tools, disk.inventory == nil {
+            ToolSetupView(model: model, disk: disk)
+        } else if let inventory = disk.inventory {
+            screen(tab, inventory)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private func screen(_ tab: AppModel.DiskTab, _ inventory: Inventory) -> some View {
         switch tab {
+        case .space:
+            SpaceView(model: model, disk: disk, inventory: inventory)
+        case .map:
+            MapView(model: model, disk: disk, inventory: inventory)
         case .files:
             content
         case .changes:
-            if let inventory = disk.inventory, !disk.isMap {
+            if disk.isMap {
+                content
+            } else {
                 ChangesView(model: model, disk: disk, inventory: inventory)
-            } else {
-                content
             }
+        case .tools:
+            ToolStorageView(model: model, disk: disk, inventory: inventory)
+                .id(disk.identity)
         case .duplicates:
-            if let inventory = disk.inventory {
-                DuplicatesView(model: model, disk: disk, inventory: inventory)
-            } else {
-                content
-            }
+            DuplicatesView(model: model, disk: disk, inventory: inventory)
         case .media:
-            if let inventory = disk.inventory {
-                MediaView(model: model, disk: disk, inventory: inventory)
-            } else {
-                content
-            }
+            MediaView(model: model, disk: disk, inventory: inventory)
         case .strata:
-            if let inventory = disk.inventory {
-                StrataView(model: model, inventory: inventory, children: disk.childIndex)
-            } else {
-                content
-            }
+            StrataView(model: model, disk: disk, inventory: inventory, children: disk.childIndex)
         }
     }
 
     @ViewBuilder
     private var content: some View {
         if let inventory = disk.inventory {
-            if model.results.nodes.isEmpty {
+            if model.isQuerying {
+                ProgressView("Searching the index…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.results.nodes.isEmpty {
                 emptyResults
             } else {
                 results(inventory)
             }
+        } else if disk.state == .disconnected {
+            message("Reconnect this disk", detail: "Connect it to your Mac to check its files.")
         } else if disk.state.isBusy {
             message("Checking files…", detail: disk.filesFreshness ?? "")
         } else if disk.accessURL == nil {
@@ -224,14 +274,17 @@ struct FilesView: View {
                     disk: disk,
                     inventory: inventory,
                     largest: largestShown,
-                    allowanceFor: $allowanceFor
+                    allowanceFor: $allowanceFor,
+                    leftoversFor: $leftoversFor
                 )
             }
+            .onChange(of: model.query.scope) { scroller.scrollTo(0, anchor: .top) }
             .onChange(of: model.focusedNode) { _, node in
-                guard let node else { return }
-                withAnimation(.easeOut(duration: 0.12)) { scroller.scrollTo(node, anchor: .center) }
+                guard let node, let position = model.results.nodes.firstIndex(of: node) else { return }
+                withAnimation(.easeOut(duration: 0.12)) { scroller.scrollTo(position, anchor: .center) }
             }
         }
+        .id(model.queryPage)
         // Arrow keys move, Return goes in, Backspace moves to the Trash — the
         // same keys the Finder uses, because someone exploring a disk should
         // not have to learn a second set.
@@ -248,6 +301,10 @@ struct FilesView: View {
 
     private var largestShown: Int64 {
         guard let inventory = disk.inventory, let first = model.results.nodes.first else { return 1 }
+        guard Int(first) < inventory.count else { return 1 }
+        if model.query.sort == .oldestFirst {
+            return model.results.nodes.reduce(1) { max($0, inventory.allocatedSize[Int($1)]) }
+        }
         return max(inventory.allocatedSize[Int(first)], 1)
     }
 
@@ -270,39 +327,30 @@ struct FilesView: View {
 
     private var notAllowed: some View {
         message(
-            "DiskBop hasn't been allowed to read this disk",
-            detail: "Choose a folder to check. Only what you choose is read, "
-                + "and only names, sizes and dates."
+            "Explore \(disk.volume.name)",
+            detail: "Select the disk in the macOS dialog, or choose a folder for a smaller scan."
         ) {
-            Button("Choose a folder…") { model.requestAccess(for: disk, wholeDisk: false) }
-                .buttonStyle(.bopFilled)
+            HStack(spacing: 10) {
+                Button("Explore disk…") { model.requestAccess(for: disk, wholeDisk: true) }
+                    .buttonStyle(.bopFilled)
+                Button("Choose folder…") { model.requestAccess(for: disk, wholeDisk: false) }
+                    .buttonStyle(.bopSoft)
+            }
         }
     }
 
     private func message(
         _ title: String,
         detail: String,
-        @ViewBuilder action: () -> some View = { EmptyView() }
+        @ViewBuilder action: @escaping () -> some View = { EmptyView() }
     ) -> some View {
-        VStack(spacing: 10) {
-            Mascot(size: 76)
-            Text(title)
-                .font(.display(17, .semibold))
-                .foregroundStyle(Palette.ink)
-            Text(detail)
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.inkSoft)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-            action()
-                .padding(.top, 4)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(40)
+        EmptyState(title: title, detail: detail, action: action)
     }
+}
 
-    // MARK: - Review bar
+// MARK: - Review bar
 
+extension FilesView {
     private var reviewBar: some View {
         HStack(spacing: 12) {
             Text("\(model.review.count) chosen")
@@ -326,16 +374,18 @@ struct FilesView: View {
                 }
                 .buttonStyle(.bopFilled)
             } else {
-                if model.canOffload(from: disk) {
+                if model.tab != .tools, model.canOffload(from: disk) {
                     // For photos and videos, "deal with it" usually means "get
                     // it off this Mac", not "throw it away".
                     Button("Move to a disk…") { model.sift.isOffloading = true }
                         .buttonStyle(.bopSoft)
                 }
                 Button("Review \(model.review.count) item\(model.review.count == 1 ? "" : "s")") {
+                    model.lastOutcome = nil
                     isReviewing = true
                 }
                 .buttonStyle(.bopFilled)
+                .disabled(!disk.allowsFileChanges)
             }
         }
         .padding(.horizontal, 24)

@@ -25,10 +25,18 @@ public struct DiskRecord: Codable, Sendable {
     public var lastSeen: Date
     public var filesUpdatedAt: Date?
     public var isWatching: Bool
+    /// Optional so a pre-pause record decodes with its original behaviour.
+    public enum FileUpdates: String, Codable, Sendable { case paused }
+    public var fileUpdates: FileUpdates?
+    public var lastFillingFastNotice: Date?
+    public var lastLowSpaceNotice: Date?
     public var bookmark: Data?
     public var offloadBookmark: Data?
     public var note: String?
     public var allowances: [String: Int64]?
+    public var toolFolders: [String: String]?
+    /// Older releases used the default scan ceiling in both processes.
+    public var maximumEntries: Int?
 
     public init(
         identity: VolumeIdentity,
@@ -68,7 +76,7 @@ public struct DiskRecord: Codable, Sendable {
     /// Without a bookmark there is no way back into the folder either — the
     /// grant is the open panel, and the agent has no window to show one in.
     public var isKeptCurrentInBackground: Bool {
-        isWatching && !isEncrypted && bookmark != nil
+        isWatching && fileUpdates != .paused && !isEncrypted && bookmark != nil
     }
 
     /// The reader the agent uses. The app writes this file with an ISO-8601

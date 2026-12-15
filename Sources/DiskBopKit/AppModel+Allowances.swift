@@ -12,8 +12,6 @@ import DiskBopCore
 @MainActor
 extension AppModel {
 
-    // MARK: - Allowances
-
     /// Gives a folder an allowance, or takes it away when `bytes` is nil.
     func setAllowance(_ bytes: Int64?, forPath path: String, on disk: Disk) {
         if let bytes, bytes > 0 {
@@ -29,7 +27,8 @@ extension AppModel {
 
     /// One reading for one row, without measuring every allowance on the disk.
     func allowanceReading(forNode node: Int32, on disk: Disk) -> Allowances.Reading? {
-        guard let inventory = disk.inventory else { return nil }
+        guard !disk.allowances.isEmpty, let inventory = disk.inventory,
+              node > 0, Int(node) < inventory.count else { return nil }
         let path = inventory.path(of: Int(node))
         guard let limit = disk.allowances[path] else { return nil }
         let index = Int(node)
@@ -38,7 +37,7 @@ extension AppModel {
             path: path,
             limit: limit,
             used: inventory.allocatedSize[index],
-            isPartial: flags.contains(.incompleteSubtree),
+            isPartial: inventory.stoppedEarly || flags.contains(.incompleteSubtree),
             node: node
         )
     }
@@ -64,8 +63,6 @@ extension AppModel {
             reading: first
         )
     }
-
-    // MARK: - Right now
 
     /// Files what a refresh saw into the ten-minute ring.
     func noteActivity(_ deltas: [String: Int64], for disk: Disk, at moment: Date = Date()) {
@@ -98,15 +95,5 @@ extension AppModel {
         // furniture and means nothing to the person reading it.
         let trimmed = name.hasSuffix(".local") ? String(name.dropLast(6)) : name
         return trimmed.isEmpty ? "this Mac" : trimmed
-    }
-
-    // MARK: - Faces
-
-    /// Which face the mascot wears. It changes on an event — a scan starting,
-    /// a forecast turning — and never on a timer.
-    var mascotFace: Mascot.Face {
-        if disks.contains(where: { $0.phase != nil }) { return .alert }
-        if disks.contains(where: { $0.weather.band == .fillingFast }) { return .concerned }
-        return .resting
     }
 }

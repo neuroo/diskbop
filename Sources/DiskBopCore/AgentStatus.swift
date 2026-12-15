@@ -73,8 +73,6 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         disks.first { $0.identity == identity }
     }
 
-    // MARK: - The file
-
     /// `nil` for a file that is missing, unreadable, truncated or written by a
     /// version that packed these fields differently. All four mean the same
     /// thing to the app — there is nothing here to read — so none of them is

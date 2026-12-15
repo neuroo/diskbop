@@ -18,26 +18,26 @@ struct ChangesView: View {
     let disk: Disk
     let inventory: Inventory
 
-    @State private var diff: InventoryDiff?
-    @State private var days: [Date] = []
+    @State private var page = HistoryReader.Page()
+    @State private var completed: Key?
+    @State private var disappeared: [FileChange] = []
+    private var diff: InventoryDiff? { completed == reloadKey ? page.comparison : nil }
+    private var days: [Date] { page.days }
     @State private var isLoading = false
     @State private var search = ""
     @State private var isPickingDay = false
     @State private var isGapExpanded = false
-    /// The folder each row is about, by file id. Built with the diff, because
-    /// finding it inside the row meant walking the location's children three
-    /// times per row on every redraw.
-    @State private var nodesByFileID: [UInt64: Int32] = [:]
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             RightNowStrip(model: model, disk: disk)
             header
-            TimelineStrip(model: model, disk: disk, days: days)
+            TimelineStrip(model: model, disk: disk, days: days, pins: page.pins.count)
             Divider().overlay(Palette.cardEdge)
             content
         }
+        .onChange(of: disk.scopeID) { isGapExpanded = false }
         .task(id: reloadKey) { await reload() }
+        .task(id: searchKey) { await findMissing() }
         .sheet(isPresented: Binding(get: { model.isPinning },
                                     set: { model.isPinning = $0 })) {
             PinSheet(model: model, disk: disk)
@@ -51,11 +51,33 @@ struct ChangesView: View {
     }
 
     /// Everything that should make the comparison run again.
-    private var reloadKey: String {
-        "\(disk.identity.rawValue)-\(model.comparisonDay?.description ?? "")-\(query)"
+    private struct Key: Equatable {
+        let disk: VolumeIdentity
+        let day: Date?
+        let revision: UInt64
+        let scope: Int32
+        let history: UInt64
     }
 
-    private var query: String { "\(model.query.scope)-\(disk.filesUpdatedAt?.description ?? "")" }
+    private struct SearchKey: Equatable {
+        let page: Key
+        let search: String
+        let revision: UInt64
+    }
+
+    private var reloadKey: Key {
+        Key(
+            disk: disk.identity,
+            day: model.comparisonDay,
+            revision: inventory.revision,
+            scope: model.query.scope,
+            history: disk.historyRevision
+        )
+    }
+
+    private var searchKey: SearchKey {
+        SearchKey(page: reloadKey, search: search, revision: disk.logRevision)
+    }
 
     // MARK: - Header
 
@@ -156,7 +178,7 @@ struct ChangesView: View {
     }
 
     private var pinOffers: [Offer] {
-        model.pins(for: disk)
+        page.pins
             .filter { pin in days.contains { Calendar.current.isDate($0, inSameDayAs: pin.day) } }
             .map { Offer(day: $0.day, label: $0.name) }
     }
@@ -187,24 +209,15 @@ struct ChangesView: View {
     private func summary(_ diff: InventoryDiff) -> String {
         let added = ByteText.short(diff.bytesAdded)
         let removed = ByteText.short(diff.bytesRemoved)
-        // Folders from the snapshot, files from the week of testimony: both
-        // are "what DiskBop noticed", and neither is a claim about the rest.
-        let touched = diff.changes.count + disk.changeLog.recent(
-            within: max(0, Date().timeIntervalSince(diff.from))
-        ).count
-        // "−0 bytes" is arithmetic, not English.
         let movement: String
         switch (diff.bytesAdded, diff.bytesRemoved) {
-        case (0, 0): movement = "nothing added or removed"
-        case (_, 0): movement = "+\(added) and nothing removed"
-        case (0, _): movement = "−\(removed) and nothing added"
-        default: movement = "+\(added), −\(removed)"
+        case (0, 0): movement = "No measurable change"
+        case (_, 0): movement = "Up \(added)"
+        case (0, _): movement = "Down \(removed)"
+        default: movement = "Up \(added) in some folders, down \(removed) in others"
         }
-        var line = "Since then: \(movement), "
-            + "\(Count.items(touched)) changed, that DiskBop noticed."
-        if diff.isPartial {
-            line += " Some folders could not be read, so these are floors."
-        }
+        var line = movement + " across the scanned location."
+        if diff.isPartial { line += " Some folders could not be compared." }
         return line
     }
 
@@ -220,7 +233,10 @@ struct ChangesView: View {
                 detail: "Come back tomorrow to see what changed. "
                     + "History is kept for the disks you are watching."
             )
-        } else if let diff, !visible(diff).isEmpty || !disappeared.isEmpty {
+        } else if page.differentLocation {
+            message("Different folder", detail: "Choose a day when this folder was being scanned.")
+        } else if diff != nil,
+                  !page.rows.isEmpty || !disappeared.isEmpty || !search.isEmpty || disk.gap != nil {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     GapSection(
@@ -228,7 +244,7 @@ struct ChangesView: View {
                         isExpanded: $isGapExpanded,
                         heading: heading
                     )
-                    folderSection(visible(diff))
+                    folderSection(page.rows)
                     DisappearedSection(
                         model: model,
                         disk: disk,
@@ -256,15 +272,10 @@ struct ChangesView: View {
     /// offer nothing to tick.
     private func node(of change: InventoryDiff.FolderChange) -> Int32? {
         guard change.kind != .disappeared else { return nil }
-        return nodesByFileID[change.key.fileID]
-    }
-
-    /// Only what is inside the folder being browsed, so Changes follows the
-    /// same location Files does.
-    private func visible(_ diff: InventoryDiff) -> [InventoryDiff.FolderChange] {
-        let scope = Int(model.query.scope)
-        guard scope < inventory.count else { return [] }
-        return diff.inside(inventory.fileID[scope])
+        guard completed == reloadKey, disk.inventory?.revision == inventory.revision,
+              let node = page.nodes[change.key.fileID],
+              inventory.name(of: Int(node)) == change.name else { return nil }
+        return node
     }
 
     @ViewBuilder
@@ -288,23 +299,30 @@ struct ChangesView: View {
                         model.open(folder: node)
                     }
                 )
+                .contextMenu {
+                    if let node = node(of: change) {
+                        ItemCommands(actions: ItemActions(model, disk, inventory, node))
+                    }
+                }
                 Divider().overlay(Palette.cardEdge.opacity(0.6)).padding(.leading, 46)
             }
         }
     }
+}
 
-    /// What went away, from the week of testimony rather than from the
-    /// snapshot: a file that arrived and left between two snapshots is
-    /// invisible to a diff and is exactly what someone is looking for.
-    private var disappeared: [FileChange] {
-        let scope = Int(model.query.scope)
-        let path = scope > 0 && scope < inventory.count ? inventory.path(of: scope) : nil
-        let gone = disk.changeLog.disappeared(under: path)
-        guard !search.isEmpty else { return Array(gone.prefix(200)) }
-        return Array(gone.filter { $0.name.localizedCaseInsensitiveContains(search) }.prefix(200))
+private extension ChangesView {
+    func findMissing() async {
+        await model.loadChangesIfNeeded(on: disk)
+        guard !Task.isCancelled else { return }
+        let key = searchKey
+        let scope = Int(key.page.scope)
+        let path = scope > 0 && scope < inventory.count ? inventory.path(of: scope) : inventory.rootPath
+        let found = await HistoryReader.disappeared(in: disk.changeLog, under: path, search: search)
+        guard !Task.isCancelled, key == searchKey else { return }
+        disappeared = found
     }
 
-    private func heading(_ title: String) -> some View {
+    func heading(_ title: String) -> some View {
         Text(title)
             .font(.system(size: 11, weight: .semibold))
             .textCase(.uppercase)
@@ -315,9 +333,9 @@ struct ChangesView: View {
             .padding(.bottom, 6)
     }
 
-    private func message(_ title: String, detail: String) -> some View {
+    func message(_ title: String, detail: String) -> some View {
         VStack(spacing: 10) {
-            Mascot(size: 72)
+            Image(systemName: "clock.arrow.circlepath").font(.largeTitle).foregroundStyle(Palette.inkSoft)
             Text(title)
                 .font(.display(16, .semibold))
                 .foregroundStyle(Palette.ink)
@@ -335,22 +353,16 @@ struct ChangesView: View {
 
     // MARK: - Loading
 
-    private func reload() async {
+    func reload() async {
+        let key = reloadKey
         isLoading = true
-        defer { isLoading = false }
-        days = model.historyDays(for: disk)
-        let chosen = model.comparisonDay ?? days.first
-        guard let chosen, let before = model.snapshot(chosen, for: disk) else {
-            diff = nil
-            return
-        }
-        diff = InventoryDiff(from: before, to: inventory)
-
-        let children = disk.childIndex ?? ChildIndex(inventory)
-        var byFileID: [UInt64: Int32] = [:]
-        for child in children.children(of: model.query.scope) {
-            byFileID[inventory.fileID[Int(child)]] = child
-        }
-        nodesByFileID = byFileID
+        let updated = await HistoryReader(disk).compare(
+            key.day, to: inventory, under: key.scope, children: disk.childIndex
+        )
+        guard !Task.isCancelled, key == reloadKey,
+              disk.inventory?.revision == inventory.revision else { return }
+        page = updated
+        completed = key
+        isLoading = false
     }
 }

@@ -17,6 +17,7 @@ struct DiskGrid<Card: View>: View {
 
     let model: AppModel
     let disks: [Disk]
+    var singleColumn = false
     /// One card, told whether the keyboard is on it and handed the closure
     /// that opens it. That closure also moves the keyboard onto the card, so
     /// an arrow key after a click carries on from where the pointer left off.
@@ -26,7 +27,7 @@ struct DiskGrid<Card: View>: View {
     @State private var width: CGFloat = 0
 
     var body: some View {
-        LazyVGrid(columns: [column], spacing: CardLayout.spacing) {
+        LazyVGrid(columns: [column], spacing: singleColumn ? 0 : CardLayout.spacing) {
             ForEach(disks) { disk in
                 card(disk, focus.identity == disk.identity) { open(disk) }
             }
@@ -36,13 +37,18 @@ struct DiskGrid<Card: View>: View {
         .focusEffectDisabled()
         .onKeyPress(.leftArrow) { move(-1); return .handled }
         .onKeyPress(.rightArrow) { move(1); return .handled }
-        .onKeyPress(.upArrow) { move(-CardLayout.columns(across: width)); return .handled }
-        .onKeyPress(.downArrow) { move(CardLayout.columns(across: width)); return .handled }
+        .onKeyPress(.upArrow) { move(-rowStride); return .handled }
+        .onKeyPress(.downArrow) { move(rowStride); return .handled }
         .onKeyPress(.return) { openFocused(); return .handled }
     }
 
+    private var rowStride: Int {
+        singleColumn ? 1 : CardLayout.columns(across: width)
+    }
+
     private var column: GridItem {
-        GridItem(
+        if singleColumn { return GridItem(.flexible()) }
+        return GridItem(
             .adaptive(minimum: CardLayout.minimumWidth, maximum: CardLayout.maximumWidth),
             spacing: CardLayout.spacing,
             alignment: .top
@@ -65,13 +71,13 @@ struct DiskGrid<Card: View>: View {
 
     private func open(_ disk: Disk) {
         focus.identity = disk.identity
-        model.open(disk: disk)
+        model.exploreDisk(disk)
     }
 
     private func openFocused() {
         guard let identity = focus.identity,
               let disk = disks.first(where: { $0.identity == identity }) else { return }
-        model.open(disk: disk)
+        model.exploreDisk(disk)
     }
 }
 
@@ -87,7 +93,7 @@ enum CardLayout {
     static let spacing: CGFloat = 18
     /// `CardBackground`'s own corner, so a highlight drawn over one lands
     /// exactly on the card's edge instead of just inside or just outside it.
-    static let radius: CGFloat = 16
+    static let radius: CGFloat = 9
 
     /// How many cards fit across a grid of this width, by the rule `.adaptive`
     /// uses: as many columns of at least `minimumWidth` as the space and the
@@ -161,6 +167,7 @@ extension Disk.State {
     var label: String {
         switch self {
         case .watching: "Watching"
+        case .capacityOnly: "Space only"
         case .updating: "Updating files"
         case .paused: "Paused"
         case .needsAccess: "Not checked yet"

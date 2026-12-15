@@ -43,9 +43,11 @@ final class ScanPipeline: @unchecked Sendable {
     /// Backpressure. Workers ahead of the assembler by more than this stop
     /// reading, which bounds how much of the tree is in flight at once.
     private let resultLimit: Int
+    private var queuedBytes = 0
+    private static let byteLimit = 8 * 1024 * 1024
 
     init(resultLimit: Int = 64) {
-        self.resultLimit = resultLimit
+        self.resultLimit = max(1, resultLimit)
     }
 
     func seed(_ directory: PendingDirectory) {
@@ -89,11 +91,18 @@ final class ScanPipeline: @unchecked Sendable {
     }
 
     func deliver(_ batch: DirectoryBatch) {
+        let bytes = batch.nameBytes.capacity + batch.entries.capacity * MemoryLayout<ScannedEntry>.stride
         condition.lock()
-        while results.count >= resultLimit && !cancelled {
+        // The first result must always be accepted, even when a single
+        // directory exceeds the queue budget. Subsequent writers wait.
+        while !cancelled && !results.isEmpty
+            && (results.count >= resultLimit || queuedBytes + bytes > Self.byteLimit) {
             condition.wait()
         }
-        results.append(batch)
+        if !cancelled {
+            results.append(batch)
+            queuedBytes += bytes
+        }
         activeWorkers -= 1
         condition.broadcast()
         condition.unlock()
@@ -110,7 +119,8 @@ final class ScanPipeline: @unchecked Sendable {
             if !results.isEmpty {
                 assembling = true
                 let batches = results
-                results.removeAll(keepingCapacity: true)
+                results = []
+                queuedBytes = 0
                 condition.broadcast()
                 return batches
             }

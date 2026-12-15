@@ -12,8 +12,8 @@ import Foundation
 /// can browse, filter and search — but never move anything on, because it is
 /// not there.
 ///
-/// It is the index snapshot, unchanged, inside an envelope. **It never
-/// contains a bookmark or a device id**, and a test proves that by searching
+/// It is the index snapshot, unchanged, inside an envelope. It never
+/// contains a bookmark or a device id, and a test proves that by searching
 /// the bytes: a map is a list of names and sizes, not a key to someone's Mac.
 public struct DiskMap: Sendable {
 

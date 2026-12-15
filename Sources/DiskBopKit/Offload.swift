@@ -36,6 +36,7 @@ enum Offload {
         let fileID: UInt64
         let modified: Int32
         let isDirectory: Bool
+        var device: Int32 = 0
     }
 
     enum Outcome: Sendable, Equatable {
@@ -62,12 +63,14 @@ enum Offload {
         for item in items where target == item.path || target.hasPrefix(item.path + "/") {
             throw Failure.destinationInsideSource
         }
-        let total = items.reduce(0) { $0 + $1.bytes }
-        let needed = Int64(Double(total) * headroom)
-        let values = try? destination.resourceValues(
-            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
-        )
-        let available = values?.volumeAvailableCapacityForImportantUsage ?? 0
+        let total = items.reduce(Int64(0)) { partial, item in
+            let sum = partial.addingReportingOverflow(item.bytes)
+            return sum.overflow || item.bytes < 0 ? Int64.max : sum.partialValue
+        }
+        let estimate = Double(total) * headroom
+        let needed = estimate >= Double(Int64.max) ? Int64.max : Int64(estimate.rounded(.up))
+        guard let reading = CapacityReader.read(destination) else { throw Failure.noDestination }
+        let available = reading.available + (reading.purgeable ?? 0)
         guard available >= needed else {
             throw Failure.notEnoughRoom(needs: needed, has: available)
         }
@@ -80,124 +83,83 @@ enum Offload {
     static func move(
         _ item: Item,
         into destination: URL,
-        isCancelled: @Sendable () -> Bool = { false },
-        onProgress: @Sendable (Int64) -> Void = { _ in },
-        // Injected so the copy-and-check path can be exercised without two
-        // real volumes; in the app it is always the real answer.
+        isCancelled: @escaping @Sendable () -> Bool = { false },
+        onProgress: @escaping @Sendable (Int64) -> Void = { _ in },
         sameVolume: (URL, URL) -> Bool = onSameVolume,
+        journal: OffloadJournal? = nil,
         trash: (URL) throws -> Void
     ) -> Outcome {
-        let source = URL(filePath: item.path)
-        let target = destination.appending(path: item.relativePath)
-        let manager = FileManager.default
-
+        let job = Transfer(isCancelled: isCancelled, onProgress: onProgress, journal: journal)
+        let source = URL(filePath: item.path, directoryHint: .notDirectory)
         do {
-            try manager.createDirectory(
-                at: target.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-        } catch {
-            return .failed(reason: "couldn't make the folder for it")
-        }
-
-        // Same volume: this is a rename. Nothing is copied, nothing is
-        // trashed, and nothing can be lost.
-        if sameVolume(source, destination) {
+            try job.checkCancellation()
+            let chosen = try Stamp(source)
+            guard chosen.matches(item) else { throw Problem.changed }
+            let target = try prepare(item, at: destination)
             let final = uncontested(target)
+            try job.checkCancellation()
+            if sameVolume(source, destination) {
+                guard try Stamp(source) == chosen else { throw Problem.changed }
+                try publish(source, at: final)
+                return .renamed(to: final.path)
+            }
+            if chosen.directory {
+                try job.copyTree(from: source, to: final, chosen: item)
+            } else {
+                try job.copyFile(from: source, to: final, chosen: chosen)
+            }
+            guard !isCancelled(), try Stamp(source) == chosen else {
+                return .failed(reason: "a verified copy was saved. The original was kept in place")
+            }
             do {
-                try manager.moveItem(at: source, to: final)
-                return .renamed(to: final.path(percentEncoded: false))
+                try trash(source)
             } catch {
-                return .failed(reason: "couldn't be moved: \(error.localizedDescription)")
+                return .failed(reason: "copy saved at \(final.path). Couldn’t move the original to the Trash")
             }
-        }
-
-        let final = uncontested(target)
-        let temporary = final.deletingLastPathComponent()
-            .appending(path: ".diskbop-\(final.lastPathComponent).part")
-
-        do {
-            let written = try copy(
-                from: source,
-                to: temporary,
-                isCancelled: isCancelled,
-                onProgress: onProgress
-            )
-            guard !isCancelled() else {
-                try? manager.removeItem(at: temporary)
-                return .failed(reason: "stopped")
-            }
-
-            // Dates, permissions, extended attributes and tags travel with it.
-            copyMetadata(from: source, to: temporary)
-
-            // Read it back and compare. This is what "checked" means.
-            let check = try digest(of: temporary, isCancelled: isCancelled)
-            guard check == written else {
-                try? manager.removeItem(at: temporary)
-                return .failed(reason: "couldn't be checked, kept in place, the copy was removed")
-            }
-
-            // The source must still be the file that was chosen (rule 4).
-            guard stillTheSame(source, as: item) else {
-                try? manager.removeItem(at: temporary)
-                return .failed(reason: "changed while copying, kept in place")
-            }
-
-            try manager.moveItem(at: temporary, to: final)
-            try trash(source)
-            return .moved(to: final.path(percentEncoded: false))
+            return .moved(to: final.path)
         } catch {
-            try? manager.removeItem(at: temporary)
             return .failed(reason: error.localizedDescription)
         }
     }
 
-    /// Copies the bytes, hashing them as they pass, and returns the hash.
-    private static func copy(
-        from source: URL,
-        to target: URL,
-        isCancelled: @Sendable () -> Bool,
-        onProgress: @Sendable (Int64) -> Void
-    ) throws -> SHA256.Digest {
-        let reading = try FileHandle(forReadingFrom: source)
-        defer { try? reading.close() }
-        FileManager.default.createFile(atPath: target.path(percentEncoded: false), contents: nil)
-        let writing = try FileHandle(forWritingTo: target)
-        defer { try? writing.close() }
-
-        var hash = SHA256()
-        while true {
-            if isCancelled() { break }
-            let chunk = try reading.read(upToCount: chunkSize) ?? Data()
-            if chunk.isEmpty { break }
-            hash.update(data: chunk)
-            try writing.write(contentsOf: chunk)
-            onProgress(Int64(chunk.count))
+    /// Build missing parent folders one at a time. Never walk through a
+    /// symlink or an unrelated mount in the destination hierarchy.
+    private static func prepare(_ item: Item, at destination: URL) throws -> URL {
+        let pieces = item.relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard destination.isFileURL, let name = pieces.last,
+              pieces.allSatisfy({ !$0.isEmpty && $0 != ".." && $0 != "." && !$0.utf8.contains(0) })
+        else { throw Problem.unsafePath }
+        let root = try Stamp(destination)
+        guard root.directory else { throw Problem.unsafePath }
+        let source = URL(filePath: item.path).resolvingSymlinksInPath().path
+        let actual = destination.resolvingSymlinksInPath().path
+        guard actual != source, !actual.hasPrefix(source + "/") else { throw Problem.unsafePath }
+        var parent = destination
+        for component in pieces.dropLast() {
+            parent.append(component: String(component), directoryHint: .isDirectory)
+            if mkdir(parent.path, 0o755) != 0, errno != EEXIST { throw Problem.unsafePath }
+            let folder = try Stamp(parent)
+            guard folder.directory, folder.volume == root.volume else { throw Problem.unsafePath }
         }
-        try writing.synchronize()
-        return hash.finalize()
+        return parent.appending(component: String(name), directoryHint: .notDirectory)
     }
 
-    /// Reads a file back and hashes it. The second read is the check.
+    static func publish(_ source: URL, at destination: URL) throws {
+        guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw Problem.collision }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     static func digest(
         of url: URL,
         isCancelled: @Sendable () -> Bool = { false }
     ) throws -> SHA256.Digest {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        var hash = SHA256()
-        while true {
-            if isCancelled() { break }
-            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-            if chunk.isEmpty { break }
-            hash.update(data: chunk)
-        }
-        return hash.finalize()
+        return try hash(handle, isCancelled: isCancelled)
     }
 
-    /// "IMG_1234 (2).MOV", the way Finder does it. A name already taken is
-    /// never overwritten.
     static func uncontested(_ url: URL) -> URL {
         let manager = FileManager.default
         guard manager.fileExists(atPath: url.path(percentEncoded: false)) else { return url }
@@ -216,14 +178,6 @@ enum Offload {
 
     /// Whether the file is still the one that was chosen, by identity and by
     /// the date it was last changed.
-    static func stillTheSame(_ url: URL, as item: Item) -> Bool {
-        var status = stat()
-        guard lstat(url.path(percentEncoded: false), &status) == 0 else { return false }
-        guard UInt64(status.st_ino) == item.fileID else { return false }
-        let modified = Inventory.referenceSeconds(fromUnix: Int64(status.st_mtimespec.tv_sec))
-        return modified == item.modified
-    }
-
     static func onSameVolume(_ source: URL, _ destination: URL) -> Bool {
         let keys: Set<URLResourceKey> = [.volumeIdentifierKey]
         let left = try? source.resourceValues(forKeys: keys).volumeIdentifier
@@ -233,11 +187,4 @@ enum Offload {
     }
 
     /// Dates, permissions, extended attributes and Finder tags.
-    private static func copyMetadata(from source: URL, to target: URL) {
-        source.path(percentEncoded: false).withCString { from in
-            target.path(percentEncoded: false).withCString { to in
-                _ = copyfile(from, to, nil, copyfile_flags_t(COPYFILE_METADATA))
-            }
-        }
-    }
 }

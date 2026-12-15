@@ -109,6 +109,37 @@ struct InventoryDiffTests {
         #expect(diff.isPartial)
     }
 
+    @Test("An update is counted once across every ancestor, even with simultaneous shrinkage")
+    func netByDirectory() throws {
+        var tree = try FixtureTree(name: "nested-diff")
+        defer { tree.remove() }
+        let gone = try tree.file("root/branch/leaf/old.bin", bytes: 800_000)
+        let before = DirectorySnapshot(of: try scan(tree))
+        try FileManager.default.removeItem(at: gone)
+        try tree.file("root/branch/next/folder/new.bin", bytes: 4_000_000)
+        try tree.file("root-file.bin", bytes: 45_000)
+        let after = DirectorySnapshot(of: try scan(tree))
+        let diff = InventoryDiff(from: before, to: after)
+        #expect(diff.bytesAdded == after.totalAllocated)
+        #expect(diff.bytesRemoved == before.totalAllocated)
+        #expect(diff.bytesAdded - diff.bytesRemoved == after.totalAllocated - before.totalAllocated)
+        #expect(change(diff, named: "root") != nil)
+        #expect(change(diff, named: "branch") != nil)
+        #expect(change(diff, named: "leaf")?.kind == .shrank)
+    }
+
+    @Test("when only an empty folder remains no bytes are counted as both moved and removed")
+    func empty() throws {
+        var tree = try FixtureTree(name: "nested-gone")
+        defer { tree.remove() }
+        try tree.file("a/b/c/old.bin", bytes: 800_000)
+        let before = DirectorySnapshot(of: try scan(tree))
+        try FileManager.default.removeItem(at: tree.root.appending(path: "a"))
+        let diff = InventoryDiff(from: before, to: try scan(tree))
+        #expect(diff.bytesAdded == 0)
+        #expect(diff.bytesRemoved == before.totalAllocated)
+    }
+
     @Test("a snapshot survives a round trip and refuses a damaged file")
     func snapshotRoundTrip() throws {
         var fixture = try FixtureTree(name: "diff-roundtrip")

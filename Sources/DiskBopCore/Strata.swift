@@ -11,7 +11,7 @@ import Foundation
 /// they last mattered, which is the more useful question when someone is
 /// deciding what they still need. It is one pass over one column.
 ///
-/// **Files only.** A folder's date is the newest thing inside it, so counting
+/// Files only. A folder's date is the newest thing inside it, so counting
 /// folders too would count the same bytes twice — and a package is one item
 /// with one date, so it counts once, as itself.
 public struct Strata: Sendable, Equatable {
@@ -42,9 +42,17 @@ public struct Strata: Sendable, Equatable {
         _ inventory: Inventory,
         under scope: Int32 = 0,
         children: ChildIndex? = nil,
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        includeHidden: Bool = true
     ) -> Self {
-        of(inventory, under: scope, children: children, calendar: calendar, alwaysWalking: false)
+        of(
+            inventory,
+            under: scope,
+            children: children,
+            calendar: calendar,
+            alwaysWalking: false,
+            includeHidden: includeHidden
+        )
     }
 
     /// The same thing, with the whole-disk shortcut refused.
@@ -59,15 +67,20 @@ public struct Strata: Sendable, Equatable {
         under scope: Int32,
         children: ChildIndex?,
         calendar: Calendar,
-        alwaysWalking: Bool
+        alwaysWalking: Bool,
+        includeHidden: Bool = true
     ) -> Self {
-        guard !inventory.isEmpty else { return .empty }
+        guard scope >= 0, Int(scope) < inventory.count, !Task.isCancelled,
+              children?.accounts(for: inventory) != false else { return .empty }
 
-        // Years are counted in a flat array rather than a dictionary. Hashing
-        // an integer a million times is most of what this pass used to do,
-        // and there are only ever a hundred years to count.
+        // A flat array rather than a dictionary: there are only ever a hundred
+        // years, and hashing an integer a million times is not free.
         let span = YearTable.lastYear - YearTable.firstYear + 1
-        let wasBlind = inventory.flags(of: Int(scope)).contains(.incompleteSubtree)
+        // A scope with an unreadable folder under it, or a walk that simply
+        // stopped — the second ends the tree wherever it got to, so every band
+        // is a floor even though nothing was refused.
+        let wasBlind = inventory.stoppedEarly
+            || inventory.flags(of: Int(scope)).contains(.incompleteSubtree)
 
         // One table for the whole pass. Asking Foundation for the year of
         // every file was three hundred milliseconds of this, and it is the
@@ -86,7 +99,7 @@ public struct Strata: Sendable, Equatable {
 
         let counted: Counted
         if wholeDisk {
-            counted = countEverything(inventory, years: years, span: span)
+            counted = countEverything(inventory, years: years, span: span, includeHidden: includeHidden)
         } else {
             var stack: [Int32] = []
             stack.reserveCapacity(1024)
@@ -94,8 +107,16 @@ public struct Strata: Sendable, Equatable {
                 stack.append(scope)
             }
             let index = children ?? ChildIndex(inventory)
-            counted = count(inventory, from: stack, index: index, years: years, span: span)
+            counted = count(
+                inventory,
+                from: stack,
+                index: index,
+                years: years,
+                span: span,
+                includeHidden: includeHidden
+            )
         }
+        guard !Task.isCancelled else { return .empty }
         let yearBytes = counted.bytes
         let yearItems = counted.items
         let unknown = counted.unknown
@@ -152,7 +173,8 @@ extension Strata {
     private static func countEverything(
         _ inventory: Inventory,
         years: YearTable,
-        span: Int
+        span: Int,
+        includeHidden: Bool = true
     ) -> Counted {
         var yearBytes = [Int64](repeating: 0, count: span)
         var yearItems = [Int](repeating: 0, count: span)
@@ -164,6 +186,7 @@ extension Strata {
         // Anything inside a package is counted as the package, and anything
         // removed is a tombstone — neither is reached by the walk either.
         let skip = Inventory.Flags.removed.rawValue | Inventory.Flags.insidePackage.rawValue
+            | (includeHidden ? 0 : Inventory.Flags.hiddenTree.rawValue)
         let blind = Inventory.Flags.unreadable.rawValue
             | Inventory.Flags.incompleteSubtree.rawValue
         let directory = Inventory.Flags.directory.rawValue
@@ -176,6 +199,7 @@ extension Strata {
         yearItems.withUnsafeMutableBufferPointer { items in
         years.withDaysBanded { banded, firstDay, bandOffset in
             for node in 1..<flagColumn.count {
+                if node & 8191 == 0, Task.isCancelled { return }
                 let flags = flagColumn[node]
                 if flags & skip != 0 { continue }
                 if flags & blind != 0 { partial = true }
@@ -241,7 +265,8 @@ extension Strata {
         from start: [Int32],
         index: ChildIndex,
         years: YearTable,
-        span: Int
+        span: Int,
+        includeHidden: Bool = true
     ) -> Counted {
         var stack = start
         var yearBytes = [Int64](repeating: 0, count: span)
@@ -261,10 +286,13 @@ extension Strata {
         yearBytes.withUnsafeMutableBufferPointer { bytes in
             yearItems.withUnsafeMutableBufferPointer { items in
                 while let node = stack.popLast() {
+                    if Task.isCancelled { return }
                     for child in index.children(of: node) {
                         let at = Int(child)
                         let flags = Inventory.Flags(rawValue: flagColumn[at])
+                        if at & 8191 == 0, Task.isCancelled { return }
                         if flags.contains(.removed) { continue }
+                        if !includeHidden, !flags.isDisjoint(with: .hiddenTree) { continue }
                         if flags.contains(.unreadable) || flags.contains(.incompleteSubtree) {
                             partial = true
                         }

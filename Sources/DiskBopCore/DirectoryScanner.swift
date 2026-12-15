@@ -11,7 +11,7 @@ import Foundation
 /// The whole design exists to make the second visit to a disk instant and the
 /// first one as close to the media's limit as a userspace program gets:
 ///
-/// - One `getattrlistbulk` call returns hundreds of entries **with** their
+/// - One `getattrlistbulk` call returns hundreds of entries with their
 ///   sizes, dates and identities. The obvious alternative, `readdir` plus a
 ///   `stat` per entry, is one syscall per file.
 /// - Subdirectories are opened with `openat` from their parent's descriptor,
@@ -42,6 +42,7 @@ public enum DirectoryScanner {
         case .failure(let failure): return .failure(ScanFailure(path: path, errorCode: failure.code))
         }
         let rootDevice = rootHandle.deviceID ?? 0
+        let options = options.scoped(to: path)
 
         let storage = InventoryStorage()
         storage.reserve(4096)
@@ -74,12 +75,13 @@ public enum DirectoryScanner {
         statistics.entries = storage.count - 1
         statistics.workerCount = options.workerCount
         statistics.engine = engineName
+        let inventory = Inventory.finished(
+            storage, root: root, deviceID: rootDevice, stoppedEarly: assembly.reachedEntryLimit
+        )
         statistics.duration = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
 
         return .success(ScanResult(
-            inventory: Inventory.finished(
-                storage, root: root, deviceID: rootDevice, stoppedEarly: assembly.reachedEntryLimit
-            ),
+            inventory: inventory,
             statistics: statistics,
             wasCancelled: token.isCancelled,
             reachedEntryLimit: assembly.reachedEntryLimit
@@ -110,17 +112,21 @@ public enum DirectoryScanner {
         while let batches = pipeline.takeResults() {
             var discovered: [PendingDirectory] = []
             for batch in batches {
-                guard let handle = batch.handle else {
-                    _ = storage.append(batch)
-                    continue
+                if token.isCancelled {
+                    pipeline.cancel()
+                    break
                 }
-                if storage.count >= options.maximumEntries {
+                let remaining = max(1, options.maximumEntries) - storage.count
+                if batch.entries.count > remaining {
+                    _ = storage.append(batch, limit: remaining)
                     assembly.reachedEntryLimit = true
                     token.cancel()
                     pipeline.cancel()
                     break
                 }
-                for node in storage.append(batch) {
+                let directories = storage.append(batch)
+                guard let handle = batch.handle else { continue }
+                for node in directories {
                     let insidePackage = batch.insidePackage
                         || storage.flags[Int(node)] & Inventory.Flags.package.rawValue != 0
                     discovered.append(PendingDirectory(
@@ -177,7 +183,7 @@ public enum DirectoryScanner {
         rootDevice: Int32,
         token: ScanToken
     ) -> [Worker] {
-        let quality: QualityOfService = options.isPassive ? .background : .utility
+        let quality = options.quality
         return (0..<count).map { _ in
             let worker = Worker()
             worker.start(quality: quality) { worker in
@@ -187,15 +193,8 @@ public enum DirectoryScanner {
 
                 while let pending = pipeline.takeWork() {
                     if token.isCancelled {
-                        pipeline.deliver(DirectoryBatch(
-                            node: pending.node,
-                            insidePackage: pending.insidePackage,
-                            handle: nil,
-                            nameBytes: [],
-                            entries: [],
-                            errorCode: ECANCELED
-                        ))
-                        continue
+                        pipeline.cancel()
+                        break
                     }
                     buffers.reset()
                     pipeline.deliver(reader.read(

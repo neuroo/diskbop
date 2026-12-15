@@ -55,7 +55,7 @@ enum AgentWork {
         await withCheckedContinuation { continuation in
             run(named: "scan") {
                 continuation.resume(
-                    returning: Scan.run(root: root, options: options, token: token)
+                    returning: Scan.forWatching(root: root, options: options, token: token)
                 )
             }
         }
@@ -69,11 +69,10 @@ enum AgentWork {
         }
     }
 
-    static func saveIndex(_ inventory: Inventory, to url: URL) async -> Bool {
+    static func prepareIndex(_ inventory: Inventory, to url: URL) async -> InventorySnapshot.Pending? {
         await withCheckedContinuation { continuation in
             run(named: "save-index") {
-                let written = (try? InventorySnapshot.write(inventory, to: url)) != nil
-                continuation.resume(returning: written)
+                continuation.resume(returning: try? InventorySnapshot.prepare(inventory, for: url))
             }
         }
     }

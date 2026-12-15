@@ -4,7 +4,7 @@
 //
 //  The one thing every refresh test asserts.
 //
-//  **A refresh must leave the index exactly as a full rescan would**, and the
+//  A refresh must leave the index exactly as a full rescan would, and the
 //  patched child map must answer exactly as a rebuilt one would. Both are
 //  checked here so that no test of a refresh can forget to, and so that the
 //  suites which have grown their own themes — coverage, hard links — hold the

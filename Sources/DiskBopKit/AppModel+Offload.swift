@@ -63,6 +63,8 @@ struct OffloadOutcome: Sendable, Equatable {
     var diskName = ""
     var failures: [Failure] = []
     var wasStopped = false
+    var namesChanged: [String] = []
+    var movedPaths: [String] = []
 
     var headline: String {
         if moved == 0 { return failures.isEmpty ? "Nothing was moved" : "Nothing could be moved" }
@@ -81,6 +83,10 @@ struct OffloadOutcome: Sendable, Equatable {
                 ? " One item was kept in place."
                 : " \(failures.count) items were kept in place."
         }
+        if let first = namesChanged.first {
+            line += " A duplicate name was saved as “\(first)”."
+            if namesChanged.count > 1 { line += " \(namesChanged.count - 1) more were renamed." }
+        }
         return line.trimmingCharacters(in: .whitespaces)
     }
 }
@@ -91,8 +97,6 @@ extension AppModel {
     /// Copies, checks, and moves the originals to the Trash — in that order,
     /// one item at a time, off the main thread.
     ///
-    /// Stopping finishes the item in flight and leaves the rest untouched,
-    /// which is the only stop that can be honest about what it did.
     func runOffload(
         _ items: [Offload.Item],
         from disk: Disk,
@@ -100,42 +104,109 @@ extension AppModel {
         at target: URL,
         grant: FolderAccess.Grant?
     ) async {
-        guard offloadRun == nil else { return }
-        let total = items.reduce(0) { $0 + $1.bytes }
+        guard canOffload(from: disk), selectedDisk === disk, disk !== destination, !items.isEmpty,
+              disks.contains(where: { $0 === destination }), !destination.isMap,
+              !destination.isEjecting, destination.volume.isMounted, !destination.volume.isReadOnly,
+              let original = disk.inventory else { return }
+        let chosen = review.chosen
+        guard items == Offload.prepared(chosen, root: original.rootPath),
+              items.allSatisfy({ $0.device == original.deviceID }) else { return }
+        let sourceID = disk.scopeID
+        let destinationID = destination.scopeID
+        await destination.recoveryTask?.value
+        guard !Task.isCancelled, disk.scopeID == sourceID, destination.scopeID == destinationID,
+              !disk.isEjecting, !destination.isEjecting,
+              selectedDisk === disk, offloadRun == nil, chosen == review.chosen else { return }
+        let token = diskWork.begin(ScanToken(), on: disk.identity)
+        diskWork.begin(token, on: destination.identity)
+        offloadToken = token
+        offloadOutcome = nil
         offloadRun = OffloadRun(
             index: 1,
             count: items.count,
-            bytesTotal: total,
+            bytesTotal: items.reduce(0) { $0 + $1.bytes },
             destinationName: destination.volume.name
         )
-        let token = ScanToken()
-        offloadToken = token
+        let scoped = target.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { target.stopAccessingSecurityScopedResource() }
+            withExtendedLifetime(grant) {}
+            diskWork.end(token, on: disk.identity)
+            diskWork.end(token, on: destination.identity)
+            offloadRun = nil
+            offloadToken = nil
+        }
 
-        var outcome = OffloadOutcome(
-            destination: target.path(percentEncoded: false),
-            destinationName: destination.volume.name,
-            diskName: disk.volume.name
+        let transfer = DiskTransfer(
+            source: original.deviceID,
+            volume: destination.volume,
+            folder: target,
+            token: token,
+            trash: trashDestination
         )
-        let journal = OffloadJournal(destination: target, disk: destination.identity)
-        journal.begin()
-        let started = Date()
+        let outcome = await carry(items, transfer: transfer, from: disk.volume.name)
+        if disk.scopeID == sourceID {
+            if selectedDisk === disk { offloadOutcome = outcome }
+            if !outcome.movedPaths.isEmpty {
+                let moved = TrashOutcome(moved: outcome.movedPaths, movedBytes: outcome.bytes)
+                await reflectMoves(moved, items: chosen, on: disk)
+            }
+        }
+        guard destination.scopeID == destinationID else { return }
+        guard outcome.moved > 0 else {
+            if !outcome.failures.isEmpty {
+                await refreshDestination(destination, folder: target, items: items)
+            }
+            return
+        }
+        destination.receivedNote = "Received \(outcome.moved) item"
+            + "\(outcome.moved == 1 ? "" : "s") from \(disk.volume.name) on "
+            + Date().formatted(.dateTime.day().month(.wide))
+        saveRecords()
+        await refreshDestination(destination, folder: target, items: items)
+    }
 
-        outcome = await carry(items, into: target, outcome: outcome, started: started)
+    /// Re-read all affected parents. The refresh will combine missing
+    /// directories at the nearest known ancestor without scanning the disk.
+    private func refreshDestination(_ disk: Disk, folder: URL, items: [Offload.Item]) async {
+        if let index = disk.inventory, disk.includes(index) {
+            let root = index.rootPath
+            let prefix = root == "/" ? "/" : root + "/"
+            let paths = await Self.destinationParents(folder, items: items)
+            guard disk.inventory?.rootPath == root, disk.includes(index) else { return }
+            for path in paths where path == root || path.hasPrefix(prefix) {
+                pendingChanges[disk.identity, default: []].insert(path)
+            }
+            if pendingChanges[disk.identity]?.isEmpty == false {
+                await applyPendingChanges(for: disk.identity, initiatedByUser: true)
+            }
+        }
+        await refreshCapacity(of: disk)
+    }
 
-        journal.finish()
-        offloadRun = nil
-        offloadOutcome = outcome
-        review.clear()
-        _ = grant
+    nonisolated private static func destinationParents(
+        _ folder: URL, items: [Offload.Item]
+    ) async -> Set<String> {
+        var parents = Set<String>()
+        for item in items {
+            let file = folder.appending(path: item.relativePath, directoryHint: .notDirectory)
+            parents.insert(file.deletingLastPathComponent().standardizedFileURL.path)
+        }
+        return parents
+    }
 
-        // The destination knows about its new files immediately, so twins,
-        // the Drawer's "What's on it" and its label are right straight away.
-        if outcome.moved > 0 {
-            destination.receivedNote = "Received \(outcome.moved) item"
-                + "\(outcome.moved == 1 ? "" : "s") from \(disk.volume.name) on "
-                + Date().formatted(.dateTime.day().month(.wide))
-            saveRecords()
-            if destination.accessURL != nil { await scan(destination) }
+    /// Check only a previously recorded temporary file. The serial handoff
+    /// keeps a new transfer from registering a partial file during recovery.
+    func scheduleRecovery(on disk: Disk) {
+        guard !disk.volume.isEncrypted, disk.volume.isMounted, disk.recoveryTask == nil,
+              !diskWork.isWorking(on: disk.identity) else { return }
+        let identity = disk.identity
+        disk.recoveryTask = Task(priority: .utility) { [weak disk] in
+            defer { disk?.recoveryTask = nil }
+            guard !Task.isCancelled else { return }
+            await ScanThread.run("transfer-recovery", quality: .utility) {
+                OffloadJournal.sweepIfNeeded(for: identity)
+            }
         }
     }
 
@@ -161,131 +232,51 @@ extension AppModel {
 
     /// The loop itself: one item at a time, stopping between items.
     ///
-    /// Stopping between items rather than inside one is what makes the outcome
-    /// truthful — an item is copied, checked and trashed, or it is untouched.
     private func carry(
-        _ items: [Offload.Item],
-        into target: URL,
-        outcome: OffloadOutcome,
-        started: Date
+        _ items: [Offload.Item], transfer: DiskTransfer, from name: String
     ) async -> OffloadOutcome {
-        var outcome = outcome
+        var outcome = OffloadOutcome(
+            destination: transfer.folder.path, destinationName: transfer.volume.name, diskName: name
+        )
+        if let error = await transfer.preflight(items) {
+            outcome.failures = [.init(name: transfer.volume.name, reason: error)]
+            return outcome
+        }
+        let started = Date()
         var done: Int64 = 0
-        let token = offloadToken ?? ScanToken()
         for (index, item) in items.enumerated() {
-            if token.isCancelled {
-                outcome.wasStopped = true
-                break
-            }
+            if transfer.token.isCancelled { outcome.wasStopped = true; break }
             offloadRun?.index = index + 1
             offloadRun?.isChecking = false
-
-            let scoped = target.startAccessingSecurityScopedResource()
-            let alreadyDone = done
-            let result = await Task.detached(priority: .userInitiated) {
-                Offload.move(
-                    item,
-                    into: target,
-                    // The one that was in progress stops too, and takes its
-                    // part file with it. `Offload.move` has always known how
-                    // to do this; nothing ever told it to.
-                    isCancelled: { token.isCancelled },
-                    // The bar moves inside a big file, not once per file: a
-                    // forty-gigabyte event is four bars otherwise.
-                    onProgress: { chunk in
-                        Task { @MainActor [weak self] in
-                            guard let self, var run = offloadRun else { return }
-                            run.bytesDone += chunk
-                            // Once its bytes are across, what is left is the
-                            // read-back — which is half the time and deserves
-                            // to be named rather than looking like a stall.
-                            run.isChecking = run.bytesDone >= alreadyDone + item.bytes
-                            offloadRun = run
-                        }
-                    }
-                ,
-                    trash: { url in try TrashService.trash(url) }
-                )
-            }.value
-            if scoped { target.stopAccessingSecurityScopedResource() }
-
-            done = alreadyDone + item.bytes
+            let result = await transfer.move(item) { [weak self, done] bytes in
+                Task { @MainActor [weak self] in
+                    guard let self, offloadToken === transfer.token, var run = offloadRun,
+                          run.index == index + 1, run.bytesDone < done + bytes else { return }
+                    run.bytesDone = done + bytes
+                    run.isChecking = bytes >= item.bytes
+                    offloadRun = run
+                }
+            }
+            done += item.bytes
             offloadRun?.bytesDone = done
             let elapsed = Date().timeIntervalSince(started)
             offloadRun?.rate = elapsed > 0 ? Double(done) / elapsed : 0
-
+            let name = (item.path as NSString).lastPathComponent
             switch result {
-            case .moved, .renamed:
+            case .moved(let path), .renamed(let path):
                 outcome.moved += 1
                 outcome.bytes += item.bytes
+                outcome.movedPaths.append(item.path)
+                let actual = (path as NSString).lastPathComponent
+                if actual != name { outcome.namesChanged.append(actual) }
             case .failed(let reason):
-                // Somebody pressing Stop is not a file that failed. It was
-                // left where it was, which is what stopping means.
-                guard !token.isCancelled else {
+                if transfer.token.isCancelled {
                     outcome.wasStopped = true
-                    return outcome
+                    if reason == "stopped" { return outcome }
                 }
-                outcome.failures.append(OffloadOutcome.Failure(
-                    name: (item.path as NSString).lastPathComponent,
-                    reason: reason
-                ))
+                outcome.failures.append(.init(name: name, reason: reason))
             }
         }
         return outcome
-    }
-}
-
-/// A note of what a copy was in the middle of.
-///
-/// A destination unplugged mid-copy leaves a `.part` file behind. The journal
-/// says which folder to sweep the next time that disk turns up, so nobody ever
-/// finds a stray half-file of their own holiday.
-struct OffloadJournal {
-    let destination: URL
-    let disk: VolumeIdentity
-
-    private var file: URL? {
-        AppSupport.operationFile(for: disk.rawValue, creating: true)
-    }
-
-    func begin() {
-        guard let file else { return }
-        let record = ["destination": destination.path(percentEncoded: false)]
-        try? JSONEncoder().encode(record).write(to: file, options: .atomic)
-    }
-
-    func finish() {
-        guard let file else { return }
-        try? FileManager.default.removeItem(at: file)
-        sweep()
-    }
-
-    /// Removes the temporary files of a copy that never finished.
-    ///
-    /// Hidden files are exactly what it is looking for: a part file is called
-    /// `.diskbop-<name>.part`, so skipping them — which is the enumerator's
-    /// usual courtesy — made this walk incapable of finding the one thing it
-    /// exists to find.
-    func sweep() {
-        let manager = FileManager.default
-        guard let walker = manager.enumerator(
-            at: destination,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) else { return }
-        for case let url as URL in walker
-        where url.lastPathComponent.hasPrefix(".diskbop-")
-            && url.pathExtension == "part" {
-            try? manager.removeItem(at: url)
-        }
-    }
-
-    /// Called when a disk connects: anything a stopped copy left behind goes.
-    static func sweepIfNeeded(for identity: VolumeIdentity) {
-        guard let file = AppSupport.operationFile(for: identity.rawValue),
-              let data = try? Data(contentsOf: file),
-              let record = try? JSONDecoder().decode([String: String].self, from: data),
-              let path = record["destination"] else { return }
-        Self(destination: URL(filePath: path), disk: identity).finish()
     }
 }

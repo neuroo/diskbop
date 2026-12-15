@@ -87,12 +87,18 @@ struct MediaDetails: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Show in Finder") { TrashService.reveal(inventory.path(of: at)) }
+                    let actions = ItemActions(model, disk, inventory, node)
+                    Button("Show in Finder", action: actions.reveal)
                         .buttonStyle(.bopQuiet)
                     Button("Open") {
                         NSWorkspace.shared.open(URL(filePath: inventory.path(of: at)))
                     }
                     .buttonStyle(.bopQuiet)
+                    if actions.canMove {
+                        Button(action: actions.move) { Image(systemName: "trash") }
+                            .buttonStyle(.bopQuiet)
+                            .accessibilityLabel(actions.trashTitle).help(actions.trashTitle)
+                    }
                 }
                 Toggle("Chosen for review", isOn: Binding(
                     get: { model.review.contains(node: node, in: inventory) },
@@ -104,6 +110,7 @@ struct MediaDetails: View {
             .padding(16)
         }
         .frame(width: 280)
+        .contextMenu { ItemCommands(actions: ItemActions(model, disk, inventory, node)) }
         .background(Palette.card)
         .task(id: node) {
             ask()
@@ -119,9 +126,9 @@ struct MediaDetails: View {
                 .interpolation(.high)
                 .scaledToFit()
                 .frame(maxWidth: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         } else {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Palette.surface)
                 .frame(height: 150)
                 .overlay {
@@ -156,7 +163,7 @@ struct MediaDetails: View {
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.surface)
+                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.surface)
             }
     }
 

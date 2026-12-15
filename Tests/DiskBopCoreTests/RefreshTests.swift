@@ -298,3 +298,92 @@ struct RefreshTests {
         #expect(inventory.totalAllocated == rescanned.totalAllocated)
     }
 }
+
+@Suite("Forgetting what the app moved itself")
+struct ForgetTests {
+
+    /// Against a rescan, which is the rule everything in a refresh is held to:
+    /// taking an item out by hand must leave the index exactly where reading
+    /// the disk again would.
+    @Test("the index matches a rescan of the same tree")
+    func matchesARescan() throws {
+        var fixture = try FixtureTree(name: "forget-rescan")
+        defer { fixture.remove() }
+        try fixture.file("keep/one.bin", bytes: 40_960)
+        try fixture.file("keep/two.bin", bytes: 8_192)
+        let doomed = try fixture.file("keep/big.bin", bytes: 400_000)
+        try fixture.file("elsewhere/other.bin", bytes: 4_096)
+
+        var inventory = try Scan.run(root: fixture.root).get().inventory
+        var children: ChildIndex? = ChildIndex(inventory)
+        let path = doomed.path(percentEncoded: false)
+
+        try FileManager.default.removeItem(at: doomed)
+        let gone = InventoryRefresh.forget(paths: [path], in: &inventory, children: &children)
+        #expect(gone == 1)
+
+        let fresh = try Scan.run(root: fixture.root).get().inventory
+        #expect(inventory.totalAllocated == fresh.totalAllocated)
+        #expect(inventory.totalLogical == fresh.totalLogical)
+        #expect(inventory.count - inventory.removedCount == fresh.count)
+    }
+
+    /// A whole folder goes with everything under it, and the totals above it
+    /// come down by what it held.
+    @Test("a folder takes its contents with it")
+    func aFolderTakesItsContents() throws {
+        var fixture = try FixtureTree(name: "forget-folder")
+        defer { fixture.remove() }
+        try fixture.file("gone/a.bin", bytes: 40_960)
+        try fixture.file("gone/deeper/b.bin", bytes: 81_920)
+        try fixture.file("stays/c.bin", bytes: 4_096)
+
+        var inventory = try Scan.run(root: fixture.root).get().inventory
+        var children: ChildIndex? = ChildIndex(inventory)
+        let folder = fixture.root.appending(path: "gone").path(percentEncoded: false)
+
+        try FileManager.default.removeItem(at: URL(filePath: folder))
+        _ = InventoryRefresh.forget(paths: [folder], in: &inventory, children: &children)
+
+        let fresh = try Scan.run(root: fixture.root).get().inventory
+        #expect(inventory.totalAllocated == fresh.totalAllocated)
+        #expect(inventory.allocatedSize[0] == fresh.allocatedSize[0])
+    }
+
+    /// The refresh that follows has to be free to look at the same folder
+    /// without noticing the removal a second time.
+    @Test("forgetting twice does nothing the second time")
+    func twiceIsOnce() throws {
+        var fixture = try FixtureTree(name: "forget-twice")
+        defer { fixture.remove() }
+        let doomed = try fixture.file("one.bin", bytes: 40_960)
+        var inventory = try Scan.run(root: fixture.root).get().inventory
+        var children: ChildIndex? = ChildIndex(inventory)
+        let path = doomed.path(percentEncoded: false)
+
+        try FileManager.default.removeItem(at: doomed)
+        #expect(InventoryRefresh.forget(paths: [path], in: &inventory, children: &children) == 1)
+        let after = inventory.totalAllocated
+        #expect(InventoryRefresh.forget(paths: [path], in: &inventory, children: &children) == 0)
+        #expect(inventory.totalAllocated == after)
+    }
+
+    /// A path that is not in this index is not somebody else's node number.
+    @Test("a path it has never seen is left alone")
+    func unknownPathsAreIgnored() throws {
+        var fixture = try FixtureTree(name: "forget-unknown")
+        defer { fixture.remove() }
+        try fixture.file("one.bin", bytes: 40_960)
+        var inventory = try Scan.run(root: fixture.root).get().inventory
+        var children: ChildIndex? = ChildIndex(inventory)
+        let before = inventory.totalAllocated
+
+        let gone = InventoryRefresh.forget(
+            paths: ["/somewhere/else/entirely.bin", fixture.root.path(percentEncoded: false) + "/nope.bin"],
+            in: &inventory,
+            children: &children
+        )
+        #expect(gone == 0)
+        #expect(inventory.totalAllocated == before)
+    }
+}

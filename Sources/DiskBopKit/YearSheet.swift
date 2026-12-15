@@ -20,11 +20,14 @@ struct YearSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var recap: YearInFiles.Recap?
+    @State private var isLoading = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            if let recap {
+            if isLoading {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 128)
+            } else if let recap {
                 tiles(recap)
                 footer(recap)
             } else {
@@ -33,17 +36,26 @@ struct YearSheet: View {
         }
         .frame(width: 620)
         .background(Palette.card)
-        .task { recap = model.yearInFiles(for: disk) }
+        .task(id: disk.historyRevision) {
+            isLoading = true
+            let scope = disk.scopeID
+            await model.loadChangesIfNeeded(on: disk)
+            guard !Task.isCancelled, scope == disk.scopeID else { return }
+            let loaded = await HistoryReader(disk).year(changes: disk.changeLog, inventory: disk.inventory)
+            guard !Task.isCancelled, scope == disk.scopeID else { return }
+            recap = loaded
+            isLoading = false
+        }
     }
 
     private var header: some View {
         HStack(alignment: .top, spacing: 14) {
-            Mascot(size: 64, face: model.mascotFace)
+            Image(systemName: "calendar").font(.largeTitle).foregroundStyle(Palette.inkSoft)
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(disk.volume.name) this year")
                     .font(.display(20, .bold))
                     .foregroundStyle(Palette.ink)
-                if let recap {
+                if !isLoading, let recap {
                     Text(window(recap))
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.inkSoft)
@@ -217,10 +229,10 @@ private struct Tile: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Palette.surface)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Palette.cardEdge, lineWidth: 1)
                 }
         }

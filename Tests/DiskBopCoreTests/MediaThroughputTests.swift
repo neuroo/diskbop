@@ -18,6 +18,7 @@ extension ThroughputTests {
     /// mean what they say.
     @Test("the media screens", .enabled(if: isEnabled))
     func mediaScreens() {
+        reportMachine()
         let inventory = Self.syntheticTree(entries: 1_000_000, mediaShare: 20)
         let children = ChildIndex(inventory)
         var table = MediaTable()

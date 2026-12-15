@@ -37,7 +37,7 @@ struct ScreenshotTests {
         size: CGSize,
         appearance: NSAppearance.Name,
         named name: String
-    ) throws {
+    ) async throws {
         let hosting = NSHostingView(
             rootView: view
                 .frame(width: size.width, height: size.height)
@@ -56,7 +56,7 @@ struct ScreenshotTests {
         hosting.layoutSubtreeIfNeeded()
         // SwiftUI settles its own layout on the run loop, so lazy rows exist
         // only after it has had a turn.
-        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        try await Task.sleep(for: .milliseconds(350))
         hosting.layoutSubtreeIfNeeded()
 
         guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
@@ -77,29 +77,35 @@ struct ScreenshotTests {
 
     /// Both appearances, because a screen that reads well in one and badly in
     /// the other is not finished.
-    func renderBoth(_ view: some View, size: CGSize, named name: String) throws {
-        try render(view, size: size, appearance: .aqua, named: "\(name)-light")
-        try render(view, size: size, appearance: .darkAqua, named: "\(name)-dark")
+    func renderBoth(_ view: some View, size: CGSize, named name: String) async throws {
+        try await render(view, size: size, appearance: .aqua, named: "\(name)-light")
+        try await render(view, size: size, appearance: .darkAqua, named: "\(name)-dark")
     }
 
-    @Test("your disks", .enabled(if: isEnabled))
-    func disksScreen() throws {
-        // The full sample, so the screen shows what it actually has to say:
-        // a card with a forecast, a card with a folder over its allowance, and
-        // a disk carrying the note its owner wrote in the Drawer.
+    @Test("where the space went", .enabled(if: isEnabled))
+    func spaceScreen() async throws {
         let model = SampleDisks.model()
-        model.select(.disks)
-        try renderBoth(
+        let inventory = try #require(model.selectedDisk?.inventory)
+        // Opened one level in, which is what a click does: the trail behind is
+        // the point of the screen and a root with one column would not show it.
+        let footage = try #require(
+            (1..<inventory.count).first { inventory.name(of: $0) == "Footage" }
+        )
+        model.open(folder: Int32(footage))
+        try await renderBoth(
             MainWindow(model: model),
-            size: CGSize(width: 1120, height: 720),
-            named: "01-your-disks"
+            // The window DiskBop opens at, because this screen is the reason
+            // that size was chosen.
+            size: CGSize(width: 1280, height: 820),
+            named: "00-space"
         )
     }
 
     @Test("a disk's files", .enabled(if: isEnabled))
-    func filesScreen() throws {
+    func filesScreen() async throws {
         let model = SampleDisks.model()
-        try renderBoth(
+        model.tab = .files
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "02-files"
@@ -107,14 +113,15 @@ struct ScreenshotTests {
     }
 
     @Test("inside a folder", .enabled(if: isEnabled))
-    func browsingScreen() throws {
+    func browsingScreen() async throws {
         let model = SampleDisks.model()
+        model.tab = .files
         let inventory = try #require(model.selectedDisk?.inventory)
         let footage = try #require(
             (1..<inventory.count).first { inventory.name(of: $0) == "Footage" }
         )
         model.open(folder: Int32(footage))
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "09-browsing"
@@ -122,13 +129,14 @@ struct ScreenshotTests {
     }
 
     @Test("files, filtered by age and size", .enabled(if: isEnabled))
-    func filteredScreen() throws {
+    func filteredScreen() async throws {
         let model = SampleDisks.model()
+        model.tab = .files
         model.query.age = .olderThan(months: 12)
-        model.query.minimumBytes = 1_000_000_000
+        model.query.minimumBytes = 1 << 30
         model.runQuery()
 
-        // **What is about to be drawn, checked before it is drawn.** A
+        // What is about to be drawn, checked before it is drawn. A
         // screenshot test asserts that a screen renders and nothing about what
         // is in it, so when `runQuery` briefly stopped filtering this suite
         // stayed green and published a picture of a list that did not match
@@ -141,13 +149,13 @@ struct ScreenshotTests {
             let name = inventory.name(of: Int(node))
             let size = inventory.allocatedSize[Int(node)]
             let isFolder = inventory.isDirectory(Int(node))
-            #expect(size >= 1_000_000_000, "\(name) is \(ByteText.short(size))")
+            #expect(size >= model.query.minimumBytes, "\(name) is \(ByteText.short(size))")
             #expect(!isFolder, "\(name) is a folder, and a filtered list is files")
         }
         for node in model.results.nodes.prefix(2) {
             model.review.toggle(node: node, in: inventory)
         }
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "03-filtered"
@@ -158,7 +166,7 @@ struct ScreenshotTests {
     /// Rendering them is how they stay designed rather than drifting into
     /// whatever SwiftUI does with an empty list.
     @Test("a disconnected disk keeps its results, labelled", .enabled(if: isEnabled))
-    func disconnectedScreen() throws {
+    func disconnectedScreen() async throws {
         let model = SampleDisks.model()
         if let disk = model.selectedDisk {
             disk.volume = SampleDisks.volume(
@@ -168,7 +176,7 @@ struct ScreenshotTests {
                 mounted: false
             )
         }
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "06-disconnected"
@@ -176,13 +184,13 @@ struct ScreenshotTests {
     }
 
     @Test("a disk nobody has allowed yet", .enabled(if: isEnabled))
-    func needsAccessScreen() throws {
+    func needsAccessScreen() async throws {
         let model = AppModel(settings: .temporary())
         let disks = SampleDisks.overview()
         disks[1].accessURL = nil
         model.adopt(disks)
         model.select(.disk(disks[1].identity))
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "07-needs-access"
@@ -190,14 +198,14 @@ struct ScreenshotTests {
     }
 
     @Test("the menu bar popover", .enabled(if: isEnabled))
-    func menuScreen() throws {
+    func menuScreen() async throws {
         let model = AppModel(settings: .temporary())
         model.adopt(SampleDisks.overview())
-        try renderBoth(
+        try await renderBoth(
             MenuContent(model: model)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .background(Palette.surface),
-            size: CGSize(width: 300, height: 370),
+            size: CGSize(width: 300, height: 398),
             named: "04-menu"
         )
     }
@@ -206,7 +214,7 @@ struct ScreenshotTests {
     /// are derived from. Iterating on them inside a full window is guesswork;
     /// at this size a wrong gradient is obvious.
     @Test("the drive artwork", .enabled(if: isEnabled))
-    func driveArtwork() throws {
+    func driveArtwork() async throws {
         let shapes: [(String, DriveArtwork.Shape)] = [
             ("Internal", .internalDrive),
             ("External", .external),
@@ -239,14 +247,14 @@ struct ScreenshotTests {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { WindowBackground() }
 
-        try renderBoth(sheet, size: CGSize(width: 1180, height: 460), named: "08-artwork")
+        try await renderBoth(sheet, size: CGSize(width: 1180, height: 460), named: "08-artwork")
     }
 
     @Test("what changed", .enabled(if: isEnabled))
-    func changesScreen() throws {
+    func changesScreen() async throws {
         let model = SampleDisks.model()
         model.tab = .changes
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "11-changes"
@@ -254,10 +262,10 @@ struct ScreenshotTests {
     }
 
     @Test("when things were last changed", .enabled(if: isEnabled))
-    func strataScreen() throws {
+    func strataScreen() async throws {
         let model = SampleDisks.model()
         model.tab = .strata
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "12-strata"
@@ -265,10 +273,10 @@ struct ScreenshotTests {
     }
 
     @Test("the drawer", .enabled(if: isEnabled))
-    func drawerScreen() throws {
+    func drawerScreen() async throws {
         let model = SampleDisks.model()
         model.select(.drawer)
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "13-drawer"
@@ -276,7 +284,7 @@ struct ScreenshotTests {
     }
 
     @Test("a disk label", .enabled(if: isEnabled))
-    func labelCard() throws {
+    func labelCard() async throws {
         let model = SampleDisks.model()
         let disk = try #require(model.drawerDisks.first)
         let card = DiskLabel.card(for: disk, folders: [
@@ -284,7 +292,7 @@ struct ScreenshotTests {
             ("Archives", 310_000_000_000),
             ("Renders", 90_000_000_000),
         ])
-        try renderBoth(
+        try await renderBoth(
             card.padding(24).background(Palette.windowBottom),
             size: CGSize(width: 300, height: 192),
             named: "14-label"
@@ -292,10 +300,11 @@ struct ScreenshotTests {
     }
 
     @Test("looking through somebody's disk map", .enabled(if: isEnabled))
-    func mapFiles() throws {
+    func mapFiles() async throws {
         let model = SampleDisks.model()
         model.adopt(SampleDisks.map())
-        try renderBoth(
+        model.tab = .files
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 720),
             named: "15-map-files"
@@ -303,11 +312,11 @@ struct ScreenshotTests {
     }
 
     @Test("a map on the disks screen, under its own heading", .enabled(if: isEnabled))
-    func mapList() throws {
+    func mapList() async throws {
         let model = SampleDisks.model()
         model.adopt(SampleDisks.map())
         model.select(.disks)
-        try renderBoth(
+        try await renderBoth(
             MainWindow(model: model),
             size: CGSize(width: 1120, height: 1180),
             named: "16-map-list"
@@ -315,9 +324,9 @@ struct ScreenshotTests {
     }
 
     @Test("the menu bar popover with a forecast", .enabled(if: isEnabled))
-    func menuWeather() throws {
+    func menuWeather() async throws {
         let model = SampleDisks.model()
-        try renderBoth(
+        try await renderBoth(
             MenuContent(model: model)
                 .frame(width: 360)
                 .background { WindowBackground() },
@@ -327,10 +336,10 @@ struct ScreenshotTests {
     }
 
     @Test("the year in files", .enabled(if: isEnabled))
-    func yearSheet() throws {
+    func yearSheet() async throws {
         let model = SampleDisks.model()
         let disk = try #require(model.selectedDisk)
-        try renderBoth(
+        try await renderBoth(
             YearSheet(model: model, disk: disk),
             size: CGSize(width: 620, height: 720),
             named: "18-year"
@@ -338,9 +347,9 @@ struct ScreenshotTests {
     }
 
     @Test("settings", .enabled(if: isEnabled))
-    func settingsScreen() throws {
+    func settingsScreen() async throws {
         let model = SampleDisks.model()
-        try renderBoth(
+        try await renderBoth(
             SettingsView(model: model),
             size: CGSize(width: 460, height: 500),
             named: "10-settings"
@@ -348,7 +357,48 @@ struct ScreenshotTests {
     }
 
     @Test("about", .enabled(if: isEnabled))
-    func aboutScreen() throws {
-        try renderBoth(AboutView(), size: CGSize(width: 400, height: 560), named: "05-about")
+    func aboutScreen() async throws {
+        try await renderBoth(AboutView(), size: CGSize(width: 400, height: 560), named: "05-about")
+    }
+}
+
+extension ScreenshotTests {
+    @Test("disk root and compact overview", .enabled(if: isEnabled))
+    func rootScreen() async throws {
+        let model = SampleDisks.model()
+        model.disks[0].filesUpdatedAt = nil
+        try await renderBoth(
+            MainWindow(model: model),
+            size: CGSize(width: 1120, height: 720),
+            named: "29-root"
+        )
+        model.select(.disks)
+        try await renderBoth(
+            MainWindow(model: model),
+            size: CGSize(width: 900, height: 620),
+            named: "30-compact"
+        )
+    }
+
+    @Test("locked disk", .enabled(if: isEnabled))
+    func lockedScreen() async throws {
+        let model = SampleDisks.model(selecting: 2)
+        try await renderBoth(
+            MainWindow(model: model),
+            size: CGSize(width: 960, height: 640),
+            named: "31-locked"
+        )
+    }
+
+    @Test("your disks", .enabled(if: isEnabled))
+    func disksScreen() async throws {
+        let model = SampleDisks.model()
+        model.disks[0].filesUpdatedAt = nil
+        model.select(.disks)
+        try await renderBoth(
+            MainWindow(model: model),
+            size: CGSize(width: 1120, height: 720),
+            named: "01-your-disks"
+        )
     }
 }

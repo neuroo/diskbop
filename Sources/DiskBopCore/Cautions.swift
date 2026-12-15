@@ -7,7 +7,7 @@ import Foundation
 
 /// Something worth knowing about an item before it goes to the Trash.
 ///
-/// **These are facts, not advice.** DiskBop does not tell anybody a file is
+/// These are facts, not advice. DiskBop does not tell anybody a file is
 /// safe to delete, and the reverse of that rule is not "stay quiet": somebody
 /// who reads paths for a living looks at `~/Library/Containers/…` and sees
 /// immediately that an app put it there, and looks at a 40 GB folder and knows

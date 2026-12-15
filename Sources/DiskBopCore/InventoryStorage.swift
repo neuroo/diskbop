@@ -108,20 +108,28 @@ final class InventoryStorage {
 
     /// Appends everything one directory held and returns the subdirectories
     /// that now need reading, already numbered.
-    func append(_ batch: DirectoryBatch) -> [Int32] {
-        if batch.errorCode != 0 {
+    func append(_ batch: DirectoryBatch, limit: Int = .max) -> [Int32] {
+        let count = min(limit, batch.entries.count)
+        if batch.errorCode != 0, count == batch.entries.count {
             let node = Int(batch.node)
             flags[node] |= Inventory.Flags.unreadable.rawValue
             unreadable.append(.init(node: batch.node, errorCode: batch.errorCode))
         }
-        guard !batch.entries.isEmpty else { return [] }
+        guard count > 0 else { return [] }
 
         let nameBase = UInt32(nameBytes.count)
-        nameBytes.append(contentsOf: batch.nameBytes)
+        if count == batch.entries.count {
+            nameBytes.append(contentsOf: batch.nameBytes)
+        } else {
+            nameBytes.append(contentsOf: batch.nameBytes.prefix(Int(batch.entries[count].nameOffset)))
+        }
 
         var directories: [Int32] = []
-        let inherited = batch.insidePackage ? Inventory.Flags.insidePackage.rawValue : 0
-        for entry in batch.entries {
+        var inherited = batch.insidePackage ? Inventory.Flags.insidePackage.rawValue : 0
+        if flags[Int(batch.node)] & Inventory.Flags.hiddenTree.rawValue != 0 {
+            inherited |= Inventory.Flags.insideHidden.rawValue
+        }
+        for entry in batch.entries.prefix(count) {
             let index = Int32(parent.count)
             var entryFlags = entry.flags | inherited
             var allocated = entry.allocatedSize
@@ -238,6 +246,17 @@ final class InventoryStorage {
         return name
     }
 
+    /// The columns keep the capacity their last doubling gave them, and that
+    /// is deliberate.
+    ///
+    /// Measured over half a million entries they hold 60 bytes an entry and
+    /// occupy 94 — 57% more than the data in them, for the life of the index.
+    /// Copying each column into an exactly-sized one does recover most of it:
+    /// 94.2 bytes an entry became 80.5. It also made the **process** bigger,
+    /// 72.0 MB to 77.4, because the buffers it frees go into the allocator's
+    /// cache rather than back to the system, and the system charges for those.
+    /// Paying in churn to save in slack is the wrong way round. Measured, not
+    /// assumed, and left as it is.
     func finish(root: URL, deviceID: Int32) -> Inventory {
         rollUp()
         return Inventory(storage: self, root: root, deviceID: deviceID, unreadable: unreadable)

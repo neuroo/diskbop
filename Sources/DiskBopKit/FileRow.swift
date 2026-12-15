@@ -31,6 +31,7 @@ struct FileRow: View {
     /// A map is somebody else's disk, as a file: there is nothing here to
     /// move, and offering to would be a lie.
     var allowsTrash = true
+    var allowsReveal = true
     var onToggle: () -> Void
     var onOpen: () -> Void
     var onTrash: () -> Void
@@ -38,131 +39,109 @@ struct FileRow: View {
     /// Media rows can go straight to Sift; a folder can be opened in the
     /// Media tab.
     var onSift: (() -> Void)?
+    /// An app row can be asked what else belongs to it.
+    var onFindLeftovers: (() -> Void)?
     var onShowInMedia: (() -> Void)?
 
     @State private var isHovering = false
 
     private var index: Int { Int(node) }
     private var flags: Inventory.Flags { inventory.flags(of: index) }
-    private var isFolder: Bool { InventoryQuery.isNavigable(node, in: inventory) }
+    private var isFolder: Bool {
+        flags.contains(.directory) && !flags.contains(.package) && !flags.contains(.removed)
+    }
+    /// An app bundle, which is the one kind of package that leaves things in
+    /// Library when it goes.
+    private var isApp: Bool {
+        flags.contains(.package) && inventory.name(of: index).hasSuffix(".app")
+    }
+
     private var isMedia: Bool {
         let kind = inventory.fileKind(of: index)
         return !isFolder && (kind == .image || kind == .video)
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            Toggle("", isOn: Binding(get: { isChosen }, set: { _ in onToggle() }))
-                .toggleStyle(.checkbox)
-                .labelsHidden()
-                .help("Add to the review list. Nothing is moved until you say so.")
-
-            Image(systemName: symbol)
+        let name = inventory.name(of: index)
+        let unknown = isFolder && inventory.descendants[index] == 0
+            && (flags.contains(.unreadable) || inventory.stoppedEarly)
+        let size = unknown ? "—" : ByteText.short(inventory.allocatedSize[index])
+        let date = dateText
+        let notes = ([detail] + badges).compactMap(\.self).joined(separator: "  ·  ")
+        let status = allowance.map(Allowances.phrase)
+        let summary = [name, notes, status, size, date, twin].compactMap { $0 }.joined(separator: ", ")
+        return HStack(spacing: 0) {
+            Image(systemName: isChosen ? "checkmark.square.fill" : "square")
                 .font(.system(size: 15))
-                .foregroundStyle(Palette.accent)
-                .frame(width: 22)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(inventory.name(of: index))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(isFolder && isHovering ? Palette.accent : Palette.ink)
-                        .lineLimit(1)
-                    ForEach(badges, id: \.self) { badge in
-                        Text(badge)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Palette.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background { Capsule().fill(Palette.accentSoft) }
-                    }
-                }
-                if let detail {
-                    Text(detail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Palette.inkFaint)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                }
-                if let allowance { allowancePill(allowance) }
-            }
-
-            Spacer(minLength: 12)
-
-            CapacityBar(fraction: fraction, height: 6, tint: Palette.accent.opacity(0.85))
-                .frame(width: 90)
-
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(ByteText.short(inventory.allocatedSize[index]))
-                    .font(.system(size: 13, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(Palette.ink)
-                Text(dateText)
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(Palette.inkFaint)
-            }
-            .frame(width: 112, alignment: .trailing)
-
+                .foregroundStyle(isChosen ? Palette.accent : Palette.inkFaint)
+                .frame(width: 38, height: 44)
+                .contentShape(Rectangle())
+                .onTapGesture { onToggle() }
+                .help("Add to review")
+                .accessibilityLabel("Choose \(name) for review")
+                .accessibilityValue(isChosen ? "Chosen" : "Not chosen")
+                .accessibilityAddTraits(isChosen ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction { onToggle() }
+            labels(name: name, notes: notes, status: status, bytes: size, date: date)
+                .contentShape(Rectangle())
+                .onTapGesture { if isFolder { onOpen() } }
+                .onTapGesture(count: 2) { if !isFolder { reveal() } }
+                .help(name)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(summary)
+                .accessibilityAction { if isFolder { onOpen() } else { reveal() } }
             if let twin {
                 Image(systemName: "square.on.square")
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.inkFaint)
                     .help(twin + " DiskBop compares names, sizes and dates, never contents.")
                     .accessibilityLabel(twin)
+                    .frame(width: 18)
+            } else {
+                Color.clear.frame(width: 18, height: 1)
             }
-
-            if allowsTrash {
-                Button {
-                    TrashService.reveal(inventory.path(of: index))
-                } label: {
-                    Image(systemName: "arrow.up.forward.app")
-                        .foregroundStyle(isHovering ? Palette.accent : Palette.inkFaint)
-                }
-                .buttonStyle(.plain)
-                .help("Show in Finder")
+            if allowsReveal { RevealButton(reveal: reveal) }
+            if isFolder {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isHovering ? Palette.accent : Palette.inkFaint)
+                    .frame(width: 22, height: 44)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onOpen() }
+                    .accessibilityHidden(true)
+            } else {
+                Color.clear.frame(width: 22, height: 1)
             }
-
-            // Only where there is something to go into, so the row's shape
-            // says whether it is a way in or a leaf.
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(isHovering ? Palette.accent : Palette.inkFaint)
-                .opacity(isFolder ? 1 : 0)
-                .frame(width: 10)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 4)
+        .frame(height: status == nil ? 51 : 67)
         .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isChosen ? Palette.accentSoft : (isHovering ? Palette.surface : .clear))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Palette.accent, lineWidth: isFocused ? 1.5 : 0)
-                }
+            Canvas { context, size in
+                let drawing = StorageRowDrawing(context, size)
+                drawing.background(active: isChosen, hovered: isHovering, focused: isFocused)
+                let line = CGRect(x: 58, y: size.height - 1, width: max(0, size.width - 58), height: 1)
+                context.fill(Path(line), with: .color(Palette.cardEdge.opacity(0.68)))
+            }
         }
         .onHover { isHovering = $0 }
-        .contentShape(Rectangle())
-        // A folder opens on a single click, because that is what a folder in a
-        // list does. A file needs a deliberate double click to be revealed, so
-        // clicking about in the list never throws you into Finder.
-        .onTapGesture { if isFolder { onOpen() } }
-        .onTapGesture(count: 2) {
-            if !isFolder, allowsTrash { TrashService.reveal(inventory.path(of: index)) }
-        }
         .contextMenu {
             if isFolder {
-                Button("Open") { onOpen() }
-                if let onShowInMedia {
+                if flags.contains(.unreadable) {
+                    if allowsReveal { Button("Choose Folder…") { onOpen() } }
+                } else {
+                    Button("Open") { onOpen() }
+                }
+                if let onShowInMedia, !flags.contains(.unreadable) {
                     Button("Show in Media") { onShowInMedia() }
                 }
             }
             if let onSift, isMedia {
                 Button("Open in Sift") { onSift() }
             }
-            if allowsTrash {
-                Button("Show in Finder") { TrashService.reveal(inventory.path(of: index)) }
+            if let onFindLeftovers, isApp {
+                Button("What did this app leave behind?…") { onFindLeftovers() }
             }
+            if allowsReveal { Button("Show in Finder") { reveal() } }
             Button(isChosen ? "Remove from review" : "Add to review") { onToggle() }
             if isFolder, let onGiveAllowance {
                 Button(allowance == nil ? "Give this folder an allowance…" : "Change its allowance…") {
@@ -173,24 +152,73 @@ struct FileRow: View {
                 Divider()
                 // Named for what it does. "Delete" would be a lie: this moves
                 // the item to the Trash, where it can be put back.
-                Button("Move to Trash") { onTrash() }
+                Button("Move to Trash…", systemImage: "trash", role: .destructive) { onTrash() }
             }
         }
     }
 
-    /// "12 GiB of 20 GiB allowance", or what it is over by. Faint until it is
-    /// over, because being under an allowance is not news.
-    private func allowancePill(_ reading: Allowances.Reading) -> some View {
-        HStack(spacing: 4) {
-            if reading.isOver {
-                Image(systemName: "gauge.with.needle")
-                    .font(.system(size: 9))
-                    .accessibilityHidden(true)
+    private func reveal() {
+        if allowsReveal { TrashService.reveal(inventory.path(of: index)) }
+    }
+
+    private func labels(
+        name: String, notes: String, status: String?, bytes: String, date: String
+    ) -> some View {
+        Canvas { context, size in
+            var drawing = StorageRowDrawing(context, size)
+            let center = size.height / 2
+            let meter = size.width > 390 ? 90.0 : 0
+            let labelWidth = size.width - 167 - meter
+            let font = Font.system(size: 13, weight: .medium)
+            let secondary = Font.system(size: 11)
+            drawing.icon(symbol, at: 15, center: center, points: 15, color: Palette.accent)
+            drawing.label(
+                name,
+                at: CGPoint(x: 38, y: notes.isEmpty ? center - 8 : 9),
+                width: labelWidth,
+                font: font,
+                color: isFolder && isHovering ? Palette.accent : Palette.ink
+            )
+            if !notes.isEmpty {
+                drawing.label(
+                    notes,
+                    at: CGPoint(x: 38, y: 26),
+                    width: labelWidth,
+                    font: secondary,
+                    color: Palette.inkSoft
+                )
             }
-            Text(Allowances.phrase(reading))
-                .font(.system(size: 10, weight: reading.isOver ? .medium : .regular))
+            if let status {
+                drawing.label(
+                    status,
+                    at: CGPoint(x: 38, y: 42),
+                    width: labelWidth,
+                    font: secondary,
+                    color: allowance?.isOver == true ? Palette.warning : Palette.inkFaint
+                )
+            }
+            if meter > 0 {
+                let track = CGRect(x: size.width - 113 - meter, y: center - 3, width: meter, height: 6)
+                drawing.bar(track, share: fraction, tint: Palette.accent.opacity(0.85))
+            }
+            drawing.label(
+                bytes,
+                at: CGPoint(x: size.width - 108, y: center - 16),
+                width: 100,
+                font: font.monospacedDigit(),
+                color: Palette.ink,
+                alignRight: true
+            )
+            drawing.label(
+                date,
+                at: CGPoint(x: size.width - 108, y: center + 1),
+                width: 100,
+                font: secondary.monospacedDigit(),
+                color: Palette.inkSoft,
+                alignRight: true
+            )
         }
-        .foregroundStyle(reading.isOver ? Palette.warning : Palette.inkFaint)
+        .lineLimit(1).truncationMode(.middle).font(.system(size: 13))
     }
 
     private var fraction: Double {
@@ -215,7 +243,7 @@ struct FileRow: View {
         // so is the difference between honest and misleading.
         if flags.contains(.dataless) { badges.append("Only in iCloud") }
         if flags.contains(.duplicateLink) { badges.append("Same file, counted once") }
-        if flags.contains(.package) { badges.append("Package") }
+        if flags.contains(.package), inventory.descendants[index] > 0 { badges.append("Package") }
         if flags.contains(.incompleteSubtree) { badges.append("Partly unreadable") }
         return badges
     }
@@ -226,6 +254,8 @@ struct FileRow: View {
         if isFolder || flags.contains(.package) {
             let count = Int(inventory.descendants[index])
             if count > 0 { return Count.items(count) }
+            if flags.contains(.unreadable) { return "Couldn’t read" }
+            if inventory.stoppedEarly { return "Size unknown" }
             return flags.contains(.package) ? "Package" : "Empty"
         }
         guard showsLocation else { return nil }

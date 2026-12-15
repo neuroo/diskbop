@@ -11,7 +11,7 @@
 /// it means reading them, which is why it happens only when somebody presses
 /// the button that says so.
 ///
-/// **What makes DiskBop's answer worth more than a duplicate finder's** is what
+/// What makes DiskBop's answer worth more than a duplicate finder's is what
 /// it already knows about the ones that are not really two copies. A hard
 /// link's second name, an APFS clone made by duplicating a file in Finder, a
 /// symbolic link — each of those looks like a duplicate to anything that reads
@@ -93,11 +93,29 @@ public enum Duplicates {
         /// Two candidates with the same one are two names for one set of bytes.
         public let storageID: UInt64
 
-        public init(node: Int32, path: String, bytes: Int64, storageID: UInt64) {
+        public let fileID: UInt64
+        public let deviceID: Int32
+        public let modified: Int32
+        public let cloudOnly: Bool
+
+        public init(
+            node: Int32,
+            path: String,
+            bytes: Int64,
+            storageID: UInt64,
+            fileID: UInt64 = 0,
+            deviceID: Int32 = 0,
+            modified: Int32 = Inventory.unknownDate,
+            cloudOnly: Bool = false
+        ) {
             self.node = node
             self.path = path
             self.bytes = bytes
             self.storageID = storageID
+            self.fileID = fileID
+            self.deviceID = deviceID
+            self.modified = modified
+            self.cloudOnly = cloudOnly
         }
     }
 
@@ -111,45 +129,87 @@ public enum Duplicates {
         in inventory: Inventory,
         under scope: Int32 = 0,
         children: ChildIndex,
-        minimumBytes: Int64 = minimumBytes
+        minimumBytes: Int64 = minimumBytes,
+        includeHidden: Bool = true,
+        token: ScanToken? = nil
     ) -> [Candidate] {
-        var bySize: [Int64: [Int32]] = [:]
+        let options = Options(minimum: minimumBytes, hidden: includeHidden, token: token)
+        let sizes = countSizes(inventory, scope, children, options)
+        var candidates: [Candidate] = []
+        visit(inventory, scope, children, options) { child, size in
+            guard (sizes[size] ?? 0) > 1 else { return }
+            let at = Int(child)
+            let id = inventory.fileID[at]
+            candidates.append(Candidate(
+                node: child,
+                path: inventory.path(of: at),
+                bytes: size,
+                storageID: inventory.cloneIDs[id] ?? id,
+                fileID: id,
+                deviceID: inventory.deviceID,
+                modified: inventory.modified[at],
+                cloudOnly: inventory.flags(of: at).contains(.dataless)
+            ))
+        }
+        return options.stopped ? [] : candidates
+    }
+
+    /// The estimate displayed before a scan needs no file paths. Count sizes
+    /// in one pass without building candidate objects or opening any file.
+    public static func estimate(
+        in index: Inventory, under scope: Int32 = 0, children: ChildIndex, includeHidden: Bool = true
+    ) -> (files: Int, bytes: Int64) {
+        let options = Options(minimum: minimumBytes, hidden: includeHidden, token: nil)
+        let sizes = countSizes(index, scope, children, options)
+        var files = 0
+        var bytes: Int64 = 0
+        for (size, count) in sizes where count > 1 {
+            files += count
+            bytes += Int64(count) * min(size, Int64(sampleBytes) * 2)
+        }
+        return (files, bytes)
+    }
+
+    private struct Options {
+        let minimum: Int64
+        let hidden: Bool
+        let token: ScanToken?
+        var stopped: Bool { Task.isCancelled || token?.isCancelled == true }
+    }
+
+    private static func countSizes(
+        _ index: Inventory, _ scope: Int32, _ children: ChildIndex, _ options: Options
+    ) -> [Int64: Int] {
+        var sizes: [Int64: Int] = [:]
+        visit(index, scope, children, options) { _, size in sizes[size, default: 0] += 1 }
+        return sizes
+    }
+
+    private static func visit(
+        _ index: Inventory,
+        _ scope: Int32,
+        _ children: ChildIndex,
+        _ options: Options,
+        accept: (Int32, Int64) -> Void
+    ) {
+        guard children.accounts(for: index), InventoryQuery.isNavigable(scope, in: index) else { return }
         var stack: [Int32] = [scope]
+        var skip: Inventory.Flags = [.removed, .package, .insidePackage, .symbolicLink]
+        if !options.hidden { skip.formUnion(.hiddenTree) }
         while let node = stack.popLast() {
+            if options.stopped { return }
             for child in children.children(of: node) {
                 let at = Int(child)
-                let flags = inventory.flags(of: at)
-                if flags.contains(.removed) { continue }
-                // A symbolic link is a name for something counted where it
-                // lives. Following one would compare a file with itself.
-                if flags.contains(.symbolicLink) { continue }
+                if at & 2047 == 0, options.stopped { return }
+                let flags = index.flags(of: at)
+                guard flags.isDisjoint(with: skip) else { continue }
                 if flags.contains(.directory) {
-                    // A package is one item to its owner, and comparing two
-                    // app bundles byte for byte is a different feature.
-                    if !flags.contains(.package) { stack.append(child) }
-                    continue
+                    stack.append(child)
+                } else if index.logicalSize[at] >= options.minimum {
+                    accept(child, index.logicalSize[at])
                 }
-                guard inventory.logicalSize[at] >= minimumBytes else { continue }
-                bySize[inventory.logicalSize[at], default: []].append(child)
             }
         }
-
-        var candidates: [Candidate] = []
-        for (bytes, nodes) in bySize where nodes.count > 1 {
-            for node in nodes {
-                let at = Int(node)
-                candidates.append(Candidate(
-                    node: node,
-                    path: inventory.path(of: at),
-                    bytes: bytes,
-                    // A hard link and a clone both mean "these bytes already
-                    // have another name", and both are the reason a duplicate
-                    // can be real and still free nothing.
-                    storageID: inventory.cloneIDs[inventory.fileID[at]] ?? inventory.fileID[at]
-                ))
-            }
-        }
-        return candidates
     }
 
     /// How much of the disk would have to be read to answer this.

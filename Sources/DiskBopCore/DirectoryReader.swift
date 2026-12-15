@@ -79,6 +79,7 @@ struct DirectoryReader {
     ) -> Int32 {
         statistics.directories += 1
         var list = AttributeRequest.list()
+        let limit = max(1, options.maximumEntries)
         while true {
             if token.isCancelled { return ECANCELED }
             let count = getattrlistbulk(
@@ -86,7 +87,10 @@ struct DirectoryReader {
             )
             statistics.bulkCalls += 1
             if count == 0 { return 0 }
-            if count < 0 { return errno }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return errno
+            }
 
             var reader = AttributeReader(buffer: buffer, byteCount: capacity, entryCount: Int(count))
             while true {
@@ -103,6 +107,8 @@ struct DirectoryReader {
                 if !options.crossMountPoints, entry.deviceID != rootDevice, entry.deviceID != 0 {
                     continue
                 }
+                if options.avoidsDataMirror, entry.isDirectory, entry.name.count == 4,
+                   entry.name.elementsEqual("Data".utf8), handle.isSystemVolumes { continue }
                 DirectoryScanner.append(
                     entry,
                     to: &buffers.entries,
@@ -110,6 +116,9 @@ struct DirectoryReader {
                     includeHidden: options.includeHidden
                 )
             }
+            // The root occupies one slot. Keep one bulk read of evidence
+            // that more entries existed, even in a single enormous folder.
+            if buffers.entries.count >= limit { return EOVERFLOW }
         }
     }
 }
@@ -121,7 +130,10 @@ struct ScanBuffers {
     var entries = ContiguousArray<ScannedEntry>()
 
     mutating func reset() {
-        names.removeAll(keepingCapacity: true)
-        entries.removeAll(keepingCapacity: true)
+        // The assembler can still own the previous batch. A shared
+        // removeAll(keepingCapacity:) allocates a fresh buffer of that
+        // capacity for every subsequent directory, even an empty one.
+        names.removeAll(keepingCapacity: names.capacity <= 64 * 1024)
+        entries.removeAll(keepingCapacity: entries.capacity <= 1024)
     }
 }

@@ -12,14 +12,9 @@
 #   DISKBOP_BUNDLE_ID   bundle identifier   (default info.neuroo.DiskBop)
 #   DISKBOP_VERSION     marketing version   (default: contents of VERSION)
 #   CODESIGN_IDENTITY   signing identity    (default "-", ad-hoc)
-#   DISKBOP_SANDBOX     1 to sign with the sandbox entitlements (default: on
-#                       for a real identity, off for ad-hoc)
+#   DISKBOP_SANDBOX     default 1, use 0 only for local development
 #
-# The sandbox is where DiskBop is meant to live, and it changes behaviour: the
-# folder picker becomes the only way in, and settings move into the container.
-# An ad-hoc build leaves it off by default so a source build behaves the same
-# way twice, and a signed build turns it on.
-#
+# Both binaries get the same file access entitlements in the standard build.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -46,9 +41,7 @@ VERSION="$MARKETING_VERSION"
 COPYRIGHT="Copyright © $(date +%Y) Romain Gaucher. MIT licensed."
 DEPLOYMENT_TARGET="14.0"
 
-if [[ -z "${DISKBOP_SANDBOX:-}" ]]; then
-	[[ "$IDENTITY" == "-" ]] && DISKBOP_SANDBOX=0 || DISKBOP_SANDBOX=1
-fi
+DISKBOP_SANDBOX="${DISKBOP_SANDBOX:-1}"
 
 DIST="$ROOT/dist"
 APP="$DIST/DiskBop.app"
@@ -62,7 +55,7 @@ echo "==> Building DiskBop $VERSION (build $BUILD_NUMBER) [$CONFIGURATION, $ARCH
 
 # ---------------------------------------------------------------- executable
 
-SWIFT_FLAGS=(--configuration "$CONFIGURATION" --disable-sandbox)
+SWIFT_FLAGS=(--configuration "$CONFIGURATION")
 case "$ARCHITECTURE" in
 	universal) SWIFT_FLAGS+=(--arch arm64 --arch x86_64) ;;
 	arm64|x86_64) SWIFT_FLAGS+=(--arch "$ARCHITECTURE") ;;
@@ -82,6 +75,8 @@ AGENT_BINARY="$BIN_PATH/DiskBopAgent"
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES" "$LAUNCH_AGENTS"
 cp "$BINARY" "$MACOS/DiskBop"
+# Bundle.module looks for the library's resources inside the finished app.
+ditto "$BIN_PATH/DiskBop_DiskBopKit.bundle" "$RESOURCES/DiskBop_DiskBopKit.bundle"
 # The background agent travels inside the app: SMAppService registers the
 # plist from Contents/Library/LaunchAgents, and the program it names is this
 # binary, so the agent is the same signed code covered by the same sandbox.
@@ -152,7 +147,7 @@ codesign --verify --strict --verbose=2 "$APP" 2>&1 | sed 's/^/    /'
 # An entitlement that did not make it into the signature is a silent failure:
 # the app launches and reads whatever it likes, which is not what was shipped.
 if [[ "$DISKBOP_SANDBOX" == "1" ]]; then
-	if codesign -d --entitlements - "$APP" 2>/dev/null | grep -q "app-sandbox"; then
+	if codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q "app-sandbox"; then
 		echo "    sandbox entitlement present"
 	else
 		echo "the sandbox entitlement is not in the signature" >&2

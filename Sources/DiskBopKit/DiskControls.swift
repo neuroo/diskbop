@@ -69,11 +69,21 @@ struct DiskSheets: ViewModifier {
     }
 
     private var trashDetail: String {
-        let total = model.pendingTrash.reduce(0) { $0 + $1.allocated }
-        // What it says is what happens: the Trash is the undo, and it does not
-        // free the space by itself.
-        return "\(ByteText.short(total)) will go to the Trash, where you can put it back. "
-            + "Files in the Trash still take up space until it is emptied."
+        let items = model.pendingTrash
+        let total = items.reduce(0) { $0 + $1.allocated }
+        var detail: [String] = []
+        if items.count == 1, let item = items.first { detail.append(item.path) }
+        if items.contains(where: \.isDirectory) {
+            detail.append("This moves the entire folder and everything inside it, including hidden files.")
+        }
+        if model.tab == .tools {
+            detail.append("Quit the tool first. It may need this data for sessions, settings or projects.")
+        }
+        if items.contains(where: \.isCloudOnly) {
+            detail.append("Changes to cloud files can sync to other devices.")
+        }
+        detail.append("\(ByteText.short(total)) on disk. Space is freed only after you empty the Trash.")
+        return detail.joined(separator: "\n\n")
     }
 }
 
@@ -86,39 +96,60 @@ struct DiskControls: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            if !disk.isMap, disk.volume.isMounted, !disk.volume.isTemporaryImage {
+                Toggle("Watch", isOn: Binding(
+                    get: { disk.isWatching },
+                    set: { model.setWatching($0, for: disk) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .fixedSize()
+                .help("Keep space readings up to date and watch the folders you allow.")
+                Divider().frame(height: 16).padding(.horizontal, 4)
+            }
             if disk.isMap {
                 Button("Forget this map") { model.forget(disk) }
                     .buttonStyle(.bopQuiet)
             } else if disk.state.isBusy {
                 Button("Stop") { disk.scanToken?.cancel() }
                     .buttonStyle(.bopQuiet)
-            } else {
-                Button("Update files") { Task { await model.scan(disk) } }
+            } else if disk.inventory != nil, disk.volume.isMounted {
+                Button("Rescan") { Task { await model.scan(disk) } }
                     .buttonStyle(.bopSoft)
                     // A disk that is not here cannot be re-read, and a button
                     // that quietly does nothing is worse than a disabled one.
                     .disabled(disk.accessURL == nil || !disk.volume.isMounted)
             }
+            EjectButton(model: model, disk: disk)
             Menu {
-                Toggle("Watch this disk", isOn: Binding(
-                    get: { disk.isWatching },
-                    set: { model.setWatching($0, for: disk) }
-                ))
-                Toggle("Pause file updates", isOn: Binding(
-                    get: { disk.arePausedFileUpdates },
-                    set: { model.setFileUpdatesPaused($0, for: disk) }
-                ))
-                Divider()
+                if !disk.volume.isMounted, !disk.isMap {
+                    Toggle("Watch when connected", isOn: Binding(
+                        get: { disk.isWatching },
+                        set: { model.setWatching($0, for: disk) }
+                    ))
+                }
+                if !disk.volume.isTemporaryImage {
+                    Toggle("Pause file updates", isOn: Binding(
+                        get: { disk.arePausedFileUpdates },
+                        set: { model.setFileUpdatesPaused($0, for: disk) }
+                    ))
+                    Divider()
+                }
                 Button("Check space now") { Task { await model.refreshCapacity(of: disk) } }
-                Button("Choose a different folder…") {
-                    model.requestAccess(for: disk, wholeDisk: false)
+                if disk.volume.isMounted, !disk.isMap {
+                    Button("Explore whole disk…") { model.requestAccess(for: disk, wholeDisk: true) }
+                    Button("Choose a different folder…") {
+                        model.requestAccess(for: disk, wholeDisk: false)
+                    }
                 }
                 if let url = disk.accessURL {
                     Button("Show checked folder in Finder") { TrashService.reveal(url.path) }
                 }
-                Divider()
-                Button("Allowances…") { model.isShowingAllowances = true }
-                Button("Show this year so far") { model.isShowingYear = true }
+                if !disk.volume.isTemporaryImage {
+                    Divider()
+                    Button("Allowances…") { model.isShowingAllowances = true }
+                    Button("Show this year so far") { model.isShowingYear = true }
+                }
                 Divider()
                 if disk.volume.isEncrypted {
                     // Rule 6: the file names on an encrypted disk never leave
@@ -140,7 +171,8 @@ struct DiskControls: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background {
-                Capsule().strokeBorder(Palette.cardEdge, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Palette.cardEdge, lineWidth: 1)
             }
         }
         .sheet(isPresented: $isSavingMap) {
@@ -171,7 +203,7 @@ struct Banner: View {
     }
 }
 
-/// Files · Changes · Strata.
+/// Keep the common views visible and leave every view reachable by shortcut.
 struct TabPicker: View {
     let model: AppModel
     /// A disk map has no history, so it has no Changes screen to offer.
@@ -179,7 +211,7 @@ struct TabPicker: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(tabs, id: \.self) { tab in
+            ForEach(tabs.filter { primary.contains($0) }, id: \.self) { tab in
                 Button {
                     model.tab = tab
                 } label: {
@@ -197,21 +229,39 @@ struct TabPicker: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut(shortcut(for: tab), modifiers: .command)
             }
+            let other = tabs.filter { !primary.contains($0) }
+            if !other.isEmpty {
+                Menu(primary.contains(model.tab) ? "More" : model.tab.label) {
+                    ForEach(other, id: \.self) { tab in
+                        Button(tab.label) { model.tab = tab }
+                            .keyboardShortcut(shortcut(for: tab), modifiers: .command)
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .padding(.horizontal, 8)
+            }
         }
         .padding(2)
         .background {
-            Capsule().strokeBorder(Palette.cardEdge, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Palette.cardEdge, lineWidth: 1)
         }
         .fixedSize()
     }
 
+    private let primary: [AppModel.DiskTab] = [.space, .map, .files]
+
     private func shortcut(for tab: AppModel.DiskTab) -> KeyEquivalent {
         switch tab {
-        case .files: "1"
-        case .changes: "2"
-        case .strata: "3"
-        case .media: "4"
-        case .duplicates: "5"
+        case .space: "1"
+        case .map: "2"
+        case .files: "3"
+        case .changes: "4"
+        case .strata: "5"
+        case .media: "6"
+        case .duplicates: "7"
+        case .tools: "8"
         }
     }
 }

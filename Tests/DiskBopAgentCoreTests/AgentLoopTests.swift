@@ -97,7 +97,7 @@ struct AgentLoopTests {
     /// The index the app would have left behind after its first scan.
     @discardableResult
     private func writeIndex(for identity: VolumeIdentity, in scene: Scene) throws -> Inventory {
-        guard case .success(let result) = DirectoryScanner.scan(root: scene.root) else {
+        guard case .success(let result) = Scan.forWatching(root: scene.root) else {
             Issue.record("the fixture tree could not be scanned")
             throw CancellationError()
         }
@@ -151,6 +151,37 @@ struct AgentLoopTests {
         #expect(status.pid == ProcessInfo.processInfo.processIdentifier)
     }
 
+    @Test("The agent honours the app scan ceiling and keeps changes queued under pressure")
+    func scanLimitAndPressure() async throws {
+        var scene = try scene("pressure")
+        defer { scene.fixture.remove() }
+        try scene.fixture.file("one.bin", bytes: 4096)
+        let identity = VolumeIdentity(uuid: "fixture-pressure")
+        try writeIndex(for: identity, in: scene)
+        var saved = try record(scene, identity: identity)
+        saved.maximumEntries = 10_000_000
+        try write([saved], to: scene)
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        #expect(await agent.start() == .running)
+        let disk = try #require(agent.disks[identity])
+        #expect(disk.scanOptions.maximumEntries == 10_000_000)
+        agent.memoryPressureChanged(.critical)
+        try scene.fixture.file("two.bin", bytes: 4096)
+        agent.absorb(.init(directories: [scene.root.path], needsFullReconciliation: false), for: identity)
+        #expect(disk.refreshTask == nil)
+        #expect(!disk.pending.isEmpty)
+        agent.memoryPressureChanged(.normal)
+        try await until("agent resumed work") {
+            let path = scene.root.appending(path: "two.bin").path
+            return ChildIndex(disk.inventory).node(for: path, in: disk.inventory) != nil
+        }
+        saved.maximumEntries = 1_000_000
+        try write([saved], to: scene)
+        await agent.adopt()
+        #expect(agent.disks[identity]?.scanOptions.maximumEntries == 1_000_000)
+    }
+
     @Test("and skips one with no index, because there is nothing to keep current")
     func skipsADiskWithNoIndex() async throws {
         var scene = try scene("no-index")
@@ -191,6 +222,56 @@ struct AgentLoopTests {
         // status entry would say what is on a disk that is supposed to be
         // unreadable once it locks.
         #expect(AgentStatus.read(from: scene.paths.statusFile) == nil)
+    }
+
+    @Test("An excessive watch backlog becomes one scan after memory recovers")
+    func excessiveBacklog() async throws {
+        var scene = try scene("burst")
+        defer { scene.fixture.remove() }
+        let identity = VolumeIdentity(uuid: "fixture-burst")
+        try writeIndex(for: identity, in: scene)
+        try write([record(scene, identity: identity)], to: scene)
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        #expect(await agent.start() == .running)
+        let disk = try #require(agent.disks[identity])
+        agent.memoryPressureChanged(.warning)
+        let burst = FileChanges(
+            directories: (0...IndexUpkeep.pendingLimit).map { scene.root.path + "/d\($0)" },
+            needsFullReconciliation: false
+        )
+        agent.absorb(burst, for: identity)
+        agent.absorb(burst, for: identity)
+        #expect(disk.wantsReconciliation && disk.pending.isEmpty)
+        #expect(disk.refreshTask == nil)
+        try scene.fixture.file("new/arrived", bytes: 43)
+        agent.memoryPressureChanged(.normal)
+        try await until("one replacement scan") { agent.indexWriteCount == 1 }
+        let updated = disk.inventory
+        #expect(ChildIndex(updated).node(for: updated.rootPath + "/new/arrived", in: updated) != nil)
+        #expect(!disk.wantsReconciliation && disk.pending.isEmpty)
+    }
+
+    @Test("The helper catches a change between the saved scan and startup")
+    func whileClosed() async throws {
+        var scene = try scene("closed")
+        defer { scene.fixture.remove() }
+        try scene.fixture.file("footage/one.bin", bytes: 4_096)
+        let identity = VolumeIdentity(uuid: "fixture-closed")
+        let before = try writeIndex(for: identity, in: scene)
+        try write([record(scene, identity: identity)], to: scene)
+        try scene.fixture.file("footage/two.bin", bytes: 8_192)
+        try await Task.sleep(for: .milliseconds(500))
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        #expect(await agent.start() == .running)
+        let generation = try #require(agent.disks[identity]?.inventory.generation)
+        try await until("offline edit to join the existing index") {
+            entryCount(in: scene, for: identity) == before.count + 1
+        }
+        let updated = try #require(agent.disks[identity]?.inventory)
+        #expect(updated.generation == generation)
+        #expect(ChildIndex(updated).node(for: updated.rootPath + "/footage/two.bin", in: updated) != nil)
     }
 
     // MARK: - Keeping it current

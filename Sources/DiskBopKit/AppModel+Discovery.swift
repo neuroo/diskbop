@@ -23,16 +23,22 @@ extension AppModel {
         records: [VolumeIdentity: DiskRecord]
     ) -> [Disk] {
         var updated: [Disk] = []
-        for volume in volumes {
+        var seen = Set<VolumeIdentity>()
+        for volume in volumes where seen.insert(volume.identity).inserted {
             let disk = byIdentity.removeValue(forKey: volume.identity)
                 ?? records[volume.identity]?.rememberedDisk()
                 ?? Disk(volume: volume)
             // What the owner wrote about a disk survives it being plugged in.
             if disk.note.isEmpty, let note = records[volume.identity]?.note { disk.note = note }
-            if disk.allowances.isEmpty, let given = records[volume.identity]?.allowances {
+            if !volume.isEncrypted, disk.allowances.isEmpty,
+               let given = records[volume.identity]?.allowances {
                 disk.allowances = given
             }
+            let changedMount = disk.volume.isMounted && disk.volume.url != volume.url
+            let becameEncrypted = !disk.volume.isEncrypted && volume.isEncrypted
             disk.volume = volume
+            disk.isRememberedOnly = false
+            if !volume.isMounted || changedMount || becameEncrypted { release(disk) }
             disk.lastSeen = Date()
             updated.append(disk)
         }
@@ -40,26 +46,63 @@ extension AppModel {
     }
 
     func refreshVolumes(readCapacity: Bool) async {
-        guard !isDiscovering else { return }
+        wantsCapacity = wantsCapacity || readCapacity
+        if isDiscovering {
+            discoveryRequested = true
+            return
+        }
         isDiscovering = true
         defer { isDiscovering = false }
+        repeat {
+            discoveryRequested = false
+            let capacity = wantsCapacity
+            wantsCapacity = false
+            let found = await ScanService.discoverVolumes()
+            await applyVolumes(found.mounted + found.locked, readCapacity: capacity)
+        } while discoveryRequested
+    }
 
-        let found = await ScanService.discoverVolumes()
-        let records = loadRecords()
+    private func retainedRecords(
+        for found: [DiscoveredVolume]
+    ) -> ([VolumeIdentity: DiskRecord], Bool) {
+        let saved = loadRecords()
+        // A previous version may have saved the image as an external SSD.
+        // Once its device type is known, never resurrect that record.
+        let temporary = Set((found + disks.map(\.volume)).filter(\.isTemporaryImage).map(\.identity))
+        var records = saved.filter { !temporary.contains($0.key) }
+        var recordsChanged = records.count != saved.count
+        let present = Set(found.map(\.identity))
+        // Finder can unmount a drive before its first capacity read or
+        // before any action has caused us to save its record.
+        for disk in disks where !disk.isMap && disk.volume.isMounted
+            && !present.contains(disk.identity) && !temporary.contains(disk.identity) {
+            records[disk.identity] = DiskRecord(disk)
+            recordsChanged = true
+        }
+        return (records, recordsChanged)
+    }
+
+    func applyVolumes(_ found: [DiscoveredVolume], readCapacity: Bool) async {
+        let (records, recordsChanged) = retainedRecords(for: found)
         var byIdentity: [VolumeIdentity: Disk] = [:]
-        for disk in disks { byIdentity[disk.identity] = disk }
-
-        var updated = merge(found.mounted + found.locked, with: &byIdentity, records: records)
+        for disk in disks where !disk.isMap { byIdentity[disk.identity] = disk }
+        let watched = Set(byIdentity.values.filter { $0.watcher != nil }.map(\.identity))
+        var updated = merge(found, with: &byIdentity, records: records)
 
         // Disks that are remembered but not here keep their card, showing what
         // was true when they were last connected.
         for (identity, record) in records where !updated.contains(where: { $0.identity == identity }) {
             let disk = byIdentity.removeValue(forKey: identity) ?? record.rememberedDisk()
+            let wasMounted = disk.volume.isMounted
             disk.volume = record.rememberedDisk().volume
-            release(disk)
+            disk.isRememberedOnly = true
+            if wasMounted || disk.volume.isEncrypted || !settings.keepsIndexesForDisconnectedDisks {
+                release(disk)
+            }
             updated.append(disk)
         }
 
+        for disk in byIdentity.values { release(disk) }
         updated.append(contentsOf: disks.filter(\.isMap))
         disks = updated.sorted { left, right in
             if left.isMap != right.isMap { return right.isMap }
@@ -67,21 +110,34 @@ extension AppModel {
             if left.volume.isMounted != right.volume.isMounted { return left.volume.isMounted }
             return left.volume.name.localizedStandardCompare(right.volume.name) == .orderedAscending
         }
+        if recordsChanged { saveRecords() }
         isReady = true
-
-        for disk in disks {
-            restoreAccess(for: disk)
-            // A copy that was interrupted left a part file behind; this is the
-            // moment to clear it, before anybody sees it.
-            if disk.volume.isMounted { OffloadJournal.sweepIfNeeded(for: disk.identity) }
-            // A disk that has come back has no watcher — it was let go when it
-            // went away — and nothing else would ever start one, so it would
-            // sit there saying "Watching" while its index quietly went stale.
-            if disk.isWatching { startWatching(disk) }
-            if readCapacity { await refreshCapacity(of: disk) }
+        scheduleCapacityChecks()
+        for disk in disks where !disk.isMap && disk.volume.isMounted { resume(disk) }
+        async let indexes: Void = restoreIndexes()
+        await restoreHistory()
+        async let readings: Void = readCapacity ? refreshCapacities(includingExternal: true) : ()
+        await indexes
+        runQuery()
+        for disk in disks where !disk.isMap && disk.volume.isMounted {
+            if !watched.contains(disk.identity), disk.watcher != nil {
+                catchUpWhileAway(disk)
+            }
         }
-        restoreHistory()
-        await restoreIndexes()
+        await readings
+        if case .disk = route, selectedDisk == nil { select(.disks) }
+    }
+
+    private func resume(_ disk: Disk) {
+        guard !disk.isEjecting else { return }
+        if disk.volume.isTemporaryImage {
+            disk.isWatching = false
+            disk.bookmark = nil
+            return
+        }
+        restoreAccess(for: disk)
+        scheduleRecovery(on: disk)
+        if disk.isWatching { startWatching(disk) }
     }
 
     /// Lets go of everything that belonged to a mounted disk.
@@ -91,27 +147,37 @@ extension AppModel {
     /// and the authorised URL has to go, or the bookmark is never re-resolved
     /// and a disk that comes back at a different mount point never works
     /// again.
-    private func release(_ disk: Disk) {
-        disk.scanToken?.cancel()
-        disk.scanToken = nil
-        disk.phase = nil
-        disk.watcher?.stop()
-        disk.watcher = nil
+    func release(_ disk: Disk) {
+        // Everything that was reading this disk, not just the scan: a
+        // duplicates pass, a read of dates, a copy from it. The path is gone,
+        // so all any of them can do now is fail once per file.
+        disk.isEjecting = false
+        disk.ejectIssue = nil
+        disk.recoveryTask?.cancel()
+        disk.invalidateTools()
+        cancelHistoryWork(on: disk)
+        diskWork.stopEverything(on: disk.identity)
+        stopFindingDuplicates(on: disk)
+        cancelMedia(for: disk)
+        stopFileUpdates(for: disk)
+        disk.scopeID = UUID()
         disk.grant?.release()
         disk.grant = nil
         disk.accessURL = nil
-        pendingChanges[disk.identity] = nil
-        refreshTasks[disk.identity]?.cancel()
-        refreshTasks[disk.identity] = nil
-
-        // An encrypted disk keeps everything about its files in memory, and
-        // this is the moment it goes: its history, its change log and what
-        // Spotlight said about its photos (rule 6).
-        guard disk.volume.isEncrypted else { return }
-        disk.memorySnapshots.removeAll()
-        disk.changeLog = ChangeLog()
-        disk.activity.clear()
-        dropMediaTable(for: disk)
+        disk.failure = nil
+        disk.capacityInFlight = false
+        if selectedDisk === disk { resetDiskSelection() }
+        if disk.volume.isEncrypted || !settings.keepsIndexesForDisconnectedDisks {
+            clearFileData(for: disk)
+            StoredState.discardIndex(for: disk.identity)
+        }
+        if disk.volume.isEncrypted {
+            disk.allowances = [:]
+            disk.overAllowances = []
+            disk.capacity = nil
+            disk.capacityLog = CapacityLog()
+            disk.weatherTracker = WeatherTracker()
+        }
     }
 
     /// The scan options a disk should use, from the media it is on and what
@@ -123,6 +189,7 @@ extension AppModel {
         )
         options.maximumEntries = settings.maximumEntries
         options.isPassive = passive
+        if passive { options.workerCount = min(2, options.workerCount) }
         return options
     }
 

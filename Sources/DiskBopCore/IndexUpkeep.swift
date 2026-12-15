@@ -17,15 +17,9 @@ public enum IndexUpkeep {
 
     /// How long changed directories are collected before they are acted on.
     ///
-    /// Longer on a big disk, on purpose — though no longer for the reason it
-    /// was written for. A refresh used to rebuild the whole parent-to-children
-    /// map before it could do anything, and folding a dozen bursts into one
-    /// divided that by a dozen; the map is patched as the refresh appends now,
-    /// and the floor of that cost is gone.
-    ///
-    /// What is left still scales: every refresh reads each dirty directory,
-    /// carries deltas to the root, and hands the window a new answer to draw.
-    /// A busy tree produces those in bursts, and nobody perceives the
+    /// Longer on a big disk, on purpose. Every refresh reads each dirty
+    /// directory, carries deltas to the root and hands the window a new answer
+    /// to draw; a busy tree produces those in bursts, and nobody perceives the
     /// difference between a folder total updating in half a second and in two.
     public static func debounce(forEntries entries: Int) -> Duration {
         .milliseconds(min(2000, max(400, entries / 1600)))
@@ -37,6 +31,23 @@ public enum IndexUpkeep {
     /// megabytes on every burst of changes buys nothing and costs real disk
     /// writes.
     public static let indexSaveInterval: TimeInterval = 60
+
+    /// Keep a bounded set while the disk is paused, scanning or busy.
+    /// On overflow a single full reconciliation covers every missed path.
+    public static let pendingLimit = 8_192
+
+    public static func enqueue(
+        _ directories: some Sequence<String>, into pending: inout Set<String>
+    ) -> Bool {
+        for path in directories {
+            pending.insert(path)
+            if pending.count > pendingLimit {
+                pending = []
+                return false
+            }
+        }
+        return true
+    }
 
     /// Whether a changed path is something DiskBop itself wrote.
     ///

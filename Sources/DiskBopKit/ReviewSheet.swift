@@ -19,84 +19,47 @@ struct ReviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isWorking = false
     @State private var thumbnails = Thumbnails()
-    /// Which chosen items share their bytes with something that is not
-    /// chosen, worked out once when the list changes.
-    ///
-    /// It was worked out inside the row, which meant a pass over the whole
-    /// index per row per redraw — forty rows on a million-entry disk is eighty
-    /// milliseconds of somebody's scrolling, spent answering the same question
-    /// forty times.
-    /// Everything worth knowing about each chosen item, worked out once when
-    /// the list changes — for the same reason as `shared` above, and resolved
-    /// by path rather than by the node number the row was picked with, since a
-    /// refresh may have renumbered everything since.
-    @State private var cautions: [String: [Caution]] = [:]
+    @State private var check = ReviewCheck.Result()
+    @State private var checked: Version?
 
-    /// Two names for one set of bytes: moving one of them frees nothing while
-    /// the other is still there, and the review sheet is the last place that
-    /// can be said before anything moves.
-    ///
-    /// One pass for the list. Almost every disk has no clones at all, and the
-    /// first line here is what makes that case free.
-    private func sharedStorage() -> [String: String] {
-        guard let inventory = disk.inventory, !inventory.cloneIDs.isEmpty else { return [:] }
-        let chosen = Set(model.review.chosen.map(\.path))
-        var found: [String: String] = [:]
-        for item in model.review.chosen {
-            guard let node = disk.childIndex?.node(for: item.path, in: inventory) else { continue }
-            let others = inventory.sharingStorage(with: Int(node))
-            guard others.contains(where: { !chosen.contains(inventory.path(of: Int($0))) }) else {
-                continue
-            }
-            found[item.path] = inventory.sharedStoragePhrase(for: Int(node))
-        }
-        return found
+    private struct Version: Equatable {
+        let selection: UInt64
+        let scope: UUID
+        let inventory: UInt64?
+        let twins: Bool
     }
 
-    /// The plain-language facts about every chosen item, in one list.
-    ///
-    /// This is the last screen before anything moves, and the only one holding
-    /// the whole selection — so it is where "this is an app", "this folder is
-    /// twelve thousand things" and "an app put this here" have to be said.
-    /// None of them is advice: the decision stays with the person, and the app
-    /// never says anything is safe to remove.
-    ///
-    /// They arrive as one ordered list rather than three differently-coloured
-    /// sentences per row. **What would be lost comes first** — a row where the
-    /// reassuring line is on top and the warning is below it is a row that
-    /// gets read as far as the reassurance.
-    private func cautionsForEverything() -> [String: [Caution]] {
-        guard let inventory = disk.inventory, let children = disk.childIndex else { return [:] }
-        let sharing = sharedStorage()
-        var found: [String: [Caution]] = [:]
-        for item in model.review.chosen {
-            guard let node = children.node(for: item.path, in: inventory) else { continue }
-            var said = Cautions.about(Int(node), in: inventory)
-            if let phrase = sharing[item.path] { said.append(Caution(phrase, .warning)) }
-            // A copy somewhere else is a fact, not a permission: it goes in
-            // the same list, in the same colour as everything else.
-            if let twin = model.twinPhrase(for: Int32(node)) { said.append(Caution(twin)) }
-            guard !said.isEmpty else { continue }
-            // Partitioned rather than sorted: `sorted(by:)` wants a strict
-            // weak ordering and would be free to reorder two warnings between
-            // one redraw and the next, which on this screen means a sentence
-            // moving under somebody's pointer as they read it.
-            found[item.path] = said.filter { $0.weight == .warning }
-                + said.filter { $0.weight == .note }
-        }
-        return found
+    private var version: Version {
+        Version(
+            selection: model.review.revision,
+            scope: disk.scopeID,
+            inventory: disk.inventory?.revision,
+            twins: disk.twins != nil
+        )
     }
 
-    private var mentionsACopyElsewhere: Bool {
-        cautions.values.contains { $0.contains { $0.text.hasPrefix("Also ") } }
+    private func checkSelection(_ wanted: Version) async {
+        guard let inventory = disk.inventory, wanted == version else { return }
+        let job = ReviewCheck(
+            inventory: inventory,
+            children: disk.childIndex,
+            identity: disk.identity,
+            name: disk.volume.name,
+            twins: disk.twins == nil ? nil : model.twinIndex
+        )
+        let answer = await job.run(model.review.chosen)
+        guard !Task.isCancelled, wanted == version else { return }
+        check = answer
+        checked = wanted
     }
 
     private var hidden: [ReviewSelection.Item] {
-        guard let inventory = disk.inventory else { return [] }
+        guard model.tab != .tools, let inventory = disk.inventory else { return [] }
         return model.review.hiddenFrom(model.results, in: inventory)
     }
 
     var body: some View {
+        let current = version
         VStack(spacing: 0) {
             if let outcome = model.lastOutcome {
                 OutcomeView(outcome: outcome) {
@@ -113,7 +76,8 @@ struct ReviewSheet: View {
         }
         .frame(width: 620, height: 560)
         .background { WindowBackground() }
-        .task(id: model.review.count) { cautions = cautionsForEverything() }
+        .task(id: current) { await checkSelection(current) }
+        .interactiveDismissDisabled(isWorking)
     }
 
     private var header: some View {
@@ -126,7 +90,10 @@ struct ReviewSheet: View {
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.inkSoft)
                 .fixedSize(horizontal: false, vertical: true)
-            if !hidden.isEmpty {
+            if model.tab == .tools {
+                Text("Check every path. This list includes anything you chose in other views.")
+                    .font(.system(size: 12)).foregroundStyle(Palette.warning)
+            } else if !hidden.isEmpty {
                 Label(
                     "\(hidden.count) of these \(hidden.count == 1 ? "is" : "are") "
                         + "hidden by the current filters.",
@@ -138,7 +105,7 @@ struct ReviewSheet: View {
             // Said once, beside the claims it qualifies, and only when there
             // are any. "Also on your backup drive" is the line most likely to
             // decide this, and what it rests on is two numbers and a name.
-            if mentionsACopyElsewhere {
+            if check.mentionsCopy {
                 Text("Where a copy is named below, DiskBop compared names, sizes "
                     + "and dates — never what is inside the files.")
                     .font(.system(size: 11))
@@ -168,7 +135,7 @@ struct ReviewSheet: View {
                                 .foregroundStyle(Palette.inkFaint)
                                 .lineLimit(2)
                                 .truncationMode(.middle)
-                            ForEach(cautions[item.path] ?? []) { caution in
+                            ForEach(check.cautions[item.path] ?? []) { caution in
                                 CautionLine(caution: caution)
                             }
                         }
@@ -183,6 +150,7 @@ struct ReviewSheet: View {
                             Image(systemName: "minus.circle").foregroundStyle(Palette.inkFaint)
                         }
                         .buttonStyle(.plain)
+                        .disabled(isWorking)
                         .help("Take this out of the list")
                     }
                     .padding(.horizontal, 20)
@@ -200,29 +168,47 @@ struct ReviewSheet: View {
                     + ByteText.short(model.review.totalAllocated))
                     .font(.display(13, .semibold))
                     .foregroundStyle(Palette.ink)
-                Text("Moving these does not free up the space by itself.")
+                Text(status)
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.inkFaint)
             }
             Spacer()
             Button("Cancel") { dismiss() }
                 .buttonStyle(.bopQuiet)
+                .disabled(isWorking)
             Button(isWorking ? "Moving…" : "Move \(model.review.count) to Trash") {
                 move()
             }
             .buttonStyle(.bopFilled)
-            .disabled(isWorking || model.review.isEmpty)
+            .disabled(!canMove)
         }
         .padding(20)
     }
 
+    private var status: String {
+        if checked != version { return "Checking the selection…" }
+        if !check.changed.isEmpty { return "Remove changed items before continuing." }
+        return "Space is freed when you empty the Trash."
+    }
+
+    private var canMove: Bool {
+        checked == version && check.changed.isEmpty && !isWorking
+            && !model.review.isEmpty && disk.allowsFileChanges
+    }
+
     private func move() {
+        guard canMove else { return }
+        let approved = version
         isWorking = true
+        let items = model.review.chosen
+        let scope = disk.scopeID
         Task {
+            defer { isWorking = false }
+            guard approved == version, disk.scopeID == scope, model.selectedDisk === disk,
+                  disk.allowsFileChanges else { return }
             // The same single path everything else moves through, so the
             // review list and a row's own menu cannot behave differently.
-            await model.moveToTrash(model.review.chosen)
-            isWorking = false
+            await model.moveToTrash(items)
         }
     }
 }
@@ -254,7 +240,7 @@ private struct OutcomeView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Mascot(size: 80)
+            Image(systemName: "trash").font(.largeTitle).foregroundStyle(Palette.inkSoft)
             Text(outcome.headline)
                 .font(.display(19, .bold))
                 .foregroundStyle(Palette.ink)
@@ -309,7 +295,9 @@ private struct ReviewThumbnail: View {
     @State private var image: NSImage?
 
     private var isMedia: Bool {
-        guard !item.isDirectory, !item.isPackage else { return false }
+        guard !item.isDirectory, !item.isPackage, !item.isCloudOnly, !item.needsLocalFile else {
+            return false
+        }
         let kind = FileKindTable.kind(forName: item.name)
         return kind == .image || kind == .video
     }
@@ -332,7 +320,7 @@ private struct ReviewThumbnail: View {
         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         .task {
             guard isMedia else { return }
-            thumbnails.request(path: item.path, size: 28, isCloudOnly: false) {
+            thumbnails.request(path: item.path, size: 28, isCloudOnly: item.isCloudOnly) {
                 image = thumbnails.image(for: Thumbnails.Key(path: item.path, size: 28))
             }
         }

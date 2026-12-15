@@ -102,4 +102,37 @@ struct AllowanceTests {
         #expect(Allowances.phrase(reading) == "over its allowance by at least \(ByteText.short(3_000))")
         #expect(Allowances.cardLine([reading])?.contains("at least") == true)
     }
+
+    /// A walk that stopped at `maximumEntries` ends the tree wherever it got
+    /// to, so every folder total in it is a floor — not only the ones with an
+    /// unreadable folder beneath them. An allowance reading that did not say
+    /// so would be telling somebody a folder is inside its budget on the
+    /// strength of a count that simply stops.
+    @Test("every reading is a floor when the scan stopped at the limit")
+    func stoppingEarlyMakesEveryTotalAFloor() throws {
+        var fixture = try FixtureTree(name: "allowance-limit")
+        defer { fixture.remove() }
+        try fixture.grow(directories: 12, filesPerDirectory: 20, bytes: 64)
+
+        let whole = try DirectoryScanner.scan(root: fixture.root).get().inventory
+        #expect(!whole.stoppedEarly)
+
+        let options = ScanOptions(workerCount: 2, maximumEntries: 60)
+        let cut = try DirectoryScanner.scan(root: fixture.root, options: options).get().inventory
+        #expect(cut.stoppedEarly)
+
+        // The same allowance, on the same folder, read against both.
+        let path = whole.path(of: 0)
+        let allowances = [path: Int64(1)]
+        let full = Allowances.readings(
+            for: allowances, in: whole, children: ChildIndex(whole)
+        )
+        #expect(full.first?.isPartial == false)
+
+        let partial = Allowances.readings(
+            for: allowances, in: cut, children: ChildIndex(cut)
+        )
+        #expect(partial.first?.isPartial == true)
+        #expect(partial.first?.used != nil)
+    }
 }

@@ -2,10 +2,7 @@
 //  OffloadVolumeTests.swift
 //  DiskBopKitTests
 //
-//  The feasibility gate on two real volumes, which is the only place the
-//  cross-volume path is genuinely exercised: a RAM disk is a different volume
-//  with a different filesystem, and `rename` across it fails the way an
-//  external disk does.
+//  An opt-in copy between two private, disposable APFS images.
 //
 //      DISKBOP_VOLUME_TESTS=1 swift test --filter OffloadVolumeTests
 //
@@ -23,44 +20,225 @@ struct OffloadVolumeTests {
 
     static let isEnabled = ProcessInfo.processInfo.environment["DISKBOP_VOLUME_TESTS"] != nil
 
-    /// A RAM disk, attached for the length of one test.
-    private struct RamDisk {
-        let device: String
+    /// Never select, format or erase a device. Each test creates a new
+    /// image file and mounts it only at its own temporary directory.
+    private struct TestImage {
+        let root: URL
         let volume: URL
 
-        /// `blocks` is in 512-byte sectors: 64 MiB is 131,072 of them.
-        init(name: String, blocks: Int = 131_072) throws {
-            let attach = try Self.run("/usr/bin/hdiutil", ["attach", "-nomount", "ram://\(blocks)"])
-            device = attach.trimmingCharacters(in: .whitespacesAndNewlines)
-            _ = try Self.run("/usr/sbin/diskutil", ["eraseVolume", "APFS", name, device])
-            volume = URL(filePath: "/Volumes/\(name)")
+        init(readOnly: Bool = false) throws {
+            let suffix = UUID().uuidString
+            root = FileManager.default.temporaryDirectory.appending(path: "diskbop-\(suffix)")
+            volume = root.appending(path: "mounted", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            let image = root.appending(path: "volume.dmg")
+            try Self.run([
+                "create", "-size", "128m", "-fs", "APFS", "-volname", "DiskBop-\(suffix.prefix(8))",
+                image.path
+            ])
+            let mode = readOnly ? ["-readonly"] : []
+            try Self.run(["attach", "-nobrowse"] + mode + ["-mountpoint", volume.path, image.path])
+        }
+
+        @MainActor
+        func disk() throws -> Disk {
+            let values = try volume.resourceValues(forKeys: [.volumeUUIDStringKey])
+            let uuid = try #require(values.volumeUUIDString)
+            let disk = ModelFixtures.mountedDisk(at: volume, name: uuid)
+            disk.isWatching = false
+            let index = try Scan.run(root: volume).get().inventory
+            disk.inventory = index
+            disk.childIndex = ChildIndex(index)
+            return disk
+        }
+
+        // A successful workspace eject can leave the file-backed device
+        // attached with no mounted volume. Resolve it by the unique fixture
+        // path and never rely on a device name saved before the eject.
+        private func attachedDevice() throws -> String? {
+            let data = try Self.run(["info", "-plist"])
+            let raw = try PropertyListSerialization.propertyList(from: data, format: nil)
+            let images = try #require((raw as? [String: Any])?["images"] as? [[String: Any]])
+            let owned = root.appending(path: "volume.dmg").resolvingSymlinksInPath().path
+            for image in images {
+                guard let path = image["image-path"] as? String,
+                      URL(filePath: path).resolvingSymlinksInPath().path == owned else { continue }
+                let entities = try #require(image["system-entities"] as? [[String: Any]])
+                let mounts = entities.compactMap { $0["mount-point"] as? String }
+                for mount in mounts {
+                    try #require(URL(filePath: mount).resolvingSymlinksInPath().path
+                        == volume.resolvingSymlinksInPath().path)
+                }
+                let base = entities.first { $0["content-hint"] as? String == "GUID_partition_scheme" }
+                let device = try #require(base?["dev-entry"] as? String)
+                try #require(device.hasPrefix("/dev/disk") && device.count > 9)
+                let numeric = device.dropFirst(9).allSatisfy(\.isNumber)
+                try #require(numeric)
+                return device
+            }
+            return nil
         }
 
         func detach() {
-            _ = try? Self.run("/usr/bin/hdiutil", ["detach", device, "-force"])
+            do {
+                if let device = try attachedDevice() { try Self.run(["detach", device]) }
+                try #require(try attachedDevice() == nil)
+                // Never recursively delete a path that held a mounted drive.
+                if FileManager.default.fileExists(atPath: volume.path) {
+                    try #require(rmdir(volume.path) == 0)
+                }
+                try FileManager.default.removeItem(at: root.appending(path: "volume.dmg"))
+                try #require(rmdir(root.path) == 0)
+            } catch {
+                Issue.record("Could not unmount the test image in \(root.path) · \(error)")
+            }
         }
 
-        static func run(_ path: String, _ arguments: [String]) throws -> String {
+        @discardableResult
+        static func run(_ arguments: [String]) throws -> Data {
             let process = Process()
-            process.executableURL = URL(filePath: path)
+            process.executableURL = URL(filePath: "/usr/bin/hdiutil")
             process.arguments = arguments
             let pipe = Pipe()
             process.standardOutput = pipe
-            process.standardError = Pipe()
+            if !arguments.contains("-plist") { process.standardError = pipe }
             try process.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            // hdiutil prints the device node and nothing else.
-            // swiftlint:disable:next optional_data_string_conversion
-            return String(decoding: data, as: UTF8.self)
+            guard process.terminationStatus == 0 else {
+                let message = String(data: data, encoding: .utf8) ?? "Disk image operation failed"
+                throw NSError(
+                    domain: "DiskBopTests",
+                    code: Int(process.terminationStatus),
+                    userInfo: [NSLocalizedDescriptionKey: message]
+                )
+            }
+            return data
         }
     }
 
-    @Test("A copy between two volumes is checked, and the original is trashed", .enabled(if: isEnabled))
-    func acrossVolumes() throws {
-        let source = try RamDisk(name: "DiskBopFrom")
+    @MainActor
+    @Test("Eject a temporary APFS volume through macOS", .enabled(if: isEnabled))
+    func ejectTemporaryVolume() async throws {
+        ModelFixtures.useScratchHome()
+        let image = try TestImage()
+        defer { image.detach() }
+        let current = try #require(VolumeCatalog.ejectionTarget(at: image.volume))
+        let metadata = try image.volume.resourceValues(forKeys: [.volumeUUIDStringKey])
+        let actual = try #require(metadata.volumeUUIDString)
+        try #require(current.identity == VolumeIdentity(uuid: actual))
+        try #require(current.url?.standardizedFileURL.path == image.volume.standardizedFileURL.path)
+        try #require(current.canEject)
+        #expect(current.isDiskImage)
+        #expect(!current.isTemporaryImage)
+        let model = AppModel(settings: .temporary())
+        let disk = Disk(volume: current)
+        model.adopt([disk])
+        defer { model.stop() }
+        let folder = image.volume.appending(path: "folder", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        #expect(VolumeCatalog.ejectionTarget(at: folder) == nil)
+        disk.accessURL = folder
+        disk.isWatching = true
+        model.startWatching(disk)
+        await model.eject(disk)
+        #expect(disk.ejectIssue == nil)
+        #expect(!disk.volume.isMounted)
+        #expect(disk.watcher == nil)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    @MainActor
+    @Test("Read-only disk images are temporary and vanish on Eject", .enabled(if: isEnabled))
+    func installerImage() async throws {
+        ModelFixtures.useScratchHome()
+        let image = try TestImage(readOnly: true)
+        defer { image.detach() }
+        let current = try #require(VolumeCatalog.ejectionTarget(at: image.volume))
+        try #require(current.isTemporaryImage && current.canEject)
+        let model = AppModel(settings: .temporary())
+        defer { model.stop() }
+        let disk = Disk(volume: current)
+        ModelFixtures.showing(disk, in: model)
+        model.setWatching(true, for: disk)
+        #expect(!disk.isWatching)
+        try #require(model.authorize(image.volume, for: disk))
+        await model.scan(disk)
+        #expect(disk.inventory != nil)
+        model.saveIndexesNow()
+        #expect(disk.bookmark == nil)
+        #expect(model.loadRecords()[disk.identity] == nil)
+        #expect(disk.indexSavedAt == nil && disk.lastSnapshotDay == nil)
+        await model.eject(disk)
+        #expect(model.route == .disks)
+        #expect(model.disks.isEmpty && model.drawerDisks.isEmpty)
+        #expect(model.loadRecords()[disk.identity] == nil)
+    }
+
+    @MainActor
+    @Test("The app checks both disks, moves only successes, updates both indexes", .enabled(if: isEnabled))
+    func appTransfer() async throws {
+        ModelFixtures.useScratchHome()
+        let source = try TestImage()
         defer { source.detach() }
-        let destination = try RamDisk(name: "DiskBopTo")
+        let destination = try TestImage()
+        defer { destination.detach() }
+        let name = "Movies/2019/trip.mov"
+        for root in [source.volume, destination.volume] {
+            let folder = root.appending(path: name).deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let file = source.volume.appending(path: name)
+        let other = source.volume.appending(path: "second.mov")
+        let bytes = Data(repeating: 72, count: 8_201)
+        try bytes.write(to: file)
+        try Data(count: 2_000).write(to: other)
+        try Data(count: 2).write(to: destination.volume.appending(path: name))
+        let model = AppModel(settings: .temporary())
+        model.settings.keepsHistory = false
+        let first = try source.disk()
+        let second = try destination.disk()
+        model.adopt([first, second])
+        model.select(.disk(first.identity))
+        defer { model.stop() }
+        let original = try #require(first.inventory)
+        let map = try #require(first.childIndex)
+        for url in [file, other] {
+            let node = try #require(map.node(for: url.path, in: original))
+            model.review.toggle(node: node, in: original)
+        }
+        let destinationTrash = ModelFixtures.trash(in: source.volume)
+        model.trashDestination = { url in
+            if url.lastPathComponent == other.lastPathComponent { throw CocoaError(.fileWriteNoPermission) }
+            try destinationTrash(url)
+        }
+        let prepared = Offload.prepared(model.review.chosen, root: original.rootPath)
+        await model.runOffload(prepared, from: first, to: second, at: destination.volume, grant: nil)
+        let outcome = try #require(model.offloadOutcome)
+        #expect(outcome.moved == 1 && outcome.failures.count == 1)
+        #expect(outcome.namesChanged == ["trip (2).mov"])
+        #expect(model.review.chosen.map(\.name) == ["second.mov"])
+        #expect(model.offloadRun == nil && model.offloadToken == nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(FileManager.default.fileExists(atPath: other.path))
+        let saved = destination.volume.appending(path: "Movies/2019/trip (2).mov")
+        #expect(try Data(contentsOf: saved) == bytes)
+        #expect(try Data(contentsOf: destination.volume.appending(path: name)).count == 2)
+        let updated = try #require(first.inventory)
+        let received = try #require(second.inventory)
+        #expect(first.childIndex?.node(for: file.path, in: updated) == nil)
+        #expect(second.childIndex?.node(for: saved.path, in: received) != nil)
+        let retained = destination.volume.appending(path: "second.mov")
+        #expect(second.childIndex?.node(for: retained.path, in: received) != nil)
+        let rescan = try Scan.run(root: destination.volume).get().inventory
+        #expect(received.totalAllocated == rescan.totalAllocated)
+    }
+
+    @Test("Check a copy between two APFS volumes before moving the original", .enabled(if: isEnabled))
+    func acrossVolumes() throws {
+        let source = try TestImage()
+        defer { source.detach() }
+        let destination = try TestImage()
         defer { destination.detach() }
 
         let file = source.volume.appending(path: "Movies/clip.mov")
@@ -88,17 +266,17 @@ struct OffloadVolumeTests {
         try Offload.check([item], into: destination.volume)
 
         var trashed: [URL] = []
-        let outcome = Offload.move(item, into: destination.volume, trash: { trashed.append($0) })
+        let outcome = Offload.move(item, into: destination.volume, trash: { url in
+            let copy = destination.volume.appending(path: "Movies/clip.mov")
+            #expect((try? Data(contentsOf: copy)) == data)
+            trashed.append(url)
+        })
 
         let copied = destination.volume.appending(path: "Movies/clip.mov")
         #expect(outcome == .moved(to: copied.path(percentEncoded: false)))
         #expect(trashed == [file])
-        // Hashed through the same path the copier uses, so the comparison is
-        // of like with like.
-        let original = URL(filePath: NSTemporaryDirectory())
-            .appending(path: "diskbop-digest-\(UUID().uuidString)")
-        try data.write(to: original)
-        defer { try? FileManager.default.removeItem(at: original) }
-        #expect(try Offload.digest(of: copied) == Offload.digest(of: original))
+        #expect(try Offload.digest(of: copied) == Offload.digest(of: file))
+        #expect(try Data(contentsOf: copied) == data)
+        #expect(try Data(contentsOf: file) == data)
     }
 }

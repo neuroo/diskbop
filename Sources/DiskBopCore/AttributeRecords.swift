@@ -49,14 +49,14 @@ enum AttributeRequest {
     ///
     /// The clone id says which bytes are shared and is genuinely free: asking
     /// for it changes the scan by nothing measurable. Its companion,
-    /// `ATTR_CMNEXT_CLONE_REFCNT`, is **not** — measured at 2,120,000
+    /// `ATTR_CMNEXT_CLONE_REFCNT`, is not — measured at 2,120,000
     /// entries/s without it and 1,220,000 with it, on the same tree, on the
     /// same machine, three runs each. APFS evidently has to go and count. So
     /// DiskBop asks for the id and counts the copies it can actually see,
     /// which is the number a person cares about anyway.
     ///
     /// These live in `forkattr`, not `commonattr`, and the kernel packs them
-    /// **after** the file group, which is why the offset depends on whether
+    /// after the file group, which is why the offset depends on whether
     /// the entry has one.
     static let fork = UInt32(ATTR_CMNEXT_CLONEID)
 
@@ -84,10 +84,10 @@ enum AttributeRequest {
 /// Two things about the packing are not what the header's bit order suggests,
 /// and both are load-bearing:
 ///
-/// - `ATTR_CMN_ERROR` is written **second**, straight after the returned-attribute
+/// - `ATTR_CMN_ERROR` is written second, straight after the returned-attribute
 ///   set, not at its bit position near the end of the common group. An entry
 ///   that failed has only those two fields, so they have to come first.
-/// - The file group is **absent entirely** for anything that is not a regular
+/// - The file group is absent entirely for anything that is not a regular
 ///   file. A directory's record simply ends after the common group, so the
 ///   record is variable-shaped and `returned.fileattr` is what says which
 ///   shape arrived.

@@ -25,15 +25,9 @@ extension InventoryRefresh {
         var previousCheck = Date()
         /// Directories a removal revealed as needing another look.
         var followUp: Set<Int32> = []
-        /// Bytes already counted under another name, so a hard link that
-        /// arrives during a refresh is not counted a second time.
-        ///
-        /// Built the first time a hard link turns up and not before. It is a
-        /// walk of the whole flags column, and once the map stopped being
-        /// rebuilt it was the last per-refresh cost that scaled with the disk
-        /// rather than with what changed — 1.5 ms on three million entries to
-        /// answer a question the great majority of refreshes never ask.
-        private var counted: Set<UInt64>?
+        var links = LinkUpdates()
+        var removedHole = false
+        var logsChanges = true
         /// Folders a change landed in, with what it did to their size. Node
         /// numbers here; they become paths once the refresh has finished, so
         /// the hot path never builds a string.
@@ -45,6 +39,7 @@ extension InventoryRefresh {
             options: ScanOptions,
             token: ScanToken
         ) {
+            let options = options.scoped(to: inventory.rootPath)
             self.children = children ?? ChildIndex(inventory)
             self.options = options
             self.reader = DirectoryReader(
@@ -52,53 +47,9 @@ extension InventoryRefresh {
             )
         }
 
-        /// Claims the storage for `fileID` on behalf of the name being looked
-        /// at, and says whether another name had already claimed it.
-        ///
-        /// Building the set here rather than up front also fixes what the
-        /// eager version got wrong: a name removed earlier in this same
-        /// refresh no longer holds a claim on bytes it has stopped carrying.
-        func storageIsClaimed(for fileID: UInt64, in inventory: Inventory) -> Bool {
-            if counted == nil { counted = Self.namesCarryingStorage(in: inventory) }
-            return counted?.insert(fileID).inserted == false
-        }
-
-        /// Other names for one set of hard-linked bytes, built the first time
-        /// a carrier is removed and not before — which on almost every disk is
-        /// never.
-        private var namesByFile: [UInt64: [Int32]]?
-
-        /// A name that still exists for `fileID` and is not carrying its bytes.
-        func survivingName(for fileID: UInt64, in inventory: Inventory) -> Int? {
-            if namesByFile == nil { namesByFile = Self.namesByFile(in: inventory) }
-            guard let names = namesByFile?[fileID] else { return nil }
-            return names.map(Int.init).first { node in
-                let flags = inventory.flags(of: node)
-                return flags.contains(.duplicateLink) && !flags.contains(.removed)
-            }
-        }
-
-        /// Every hard-linked entry, by the bytes it points at.
-        private static func namesByFile(in inventory: Inventory) -> [UInt64: [Int32]] {
-            var names: [UInt64: [Int32]] = [:]
-            let wanted = Inventory.Flags.hardLinked.rawValue
-            for node in 0..<inventory.count where inventory.flags[node] & wanted != 0 {
-                names[inventory.fileID[node], default: []].append(Int32(node))
-            }
-            return names
-        }
-
-        /// The names currently carrying the allocation for shared bytes.
-        private static func namesCarryingStorage(in inventory: Inventory) -> Set<UInt64> {
-            let wanted = Inventory.Flags.hardLinked.rawValue
-            let unwanted = Inventory.Flags.duplicateLink.rawValue
-                | Inventory.Flags.removed.rawValue
-            var names: Set<UInt64> = []
-            for node in 0..<inventory.count
-            where inventory.flags[node] & wanted != 0 && inventory.flags[node] & unwanted == 0 {
-                names.insert(inventory.fileID[node])
-            }
-            return names
+        func finish(in inventory: inout Inventory) {
+            if removedHole { inventory.repairCoverage() }
+            links.settle(in: &inventory, context: self)
         }
 
         /// Writes down one thing that happened, with the window it happened
@@ -109,6 +60,7 @@ extension InventoryRefresh {
         /// would report the same growth twice. A package is a file for this
         /// purpose, because that is how it is shown.
         func note(_ operation: FileChange.Operation, at node: Int, in inventory: Inventory) {
+            guard logsChanges else { return }
             let flags = inventory.flags(of: node)
             guard !flags.contains(.directory) || flags.contains(.package) else { return }
             let parent = Int(inventory.parent[node])
@@ -139,14 +91,27 @@ extension InventoryRefresh {
         /// it is visited; `refresh` skips what a parent has already tombstoned.
         func resolve(_ paths: [String], in inventory: Inventory) -> [Int32] {
             var nodes: Set<Int32> = []
-            for path in paths {
-                if let node = children.node(for: path, in: inventory),
-                   inventory.isDirectory(Int(node)),
-                   !inventory.flags(of: Int(node)).contains(.removed) {
-                    nodes.insert(node)
-                } else {
-                    outcome.unresolved += 1
+            let root = inventory.rootPath
+            let prefix = root == "/" ? "/" : root + "/"
+            var pending = paths
+            while !pending.isEmpty && !reader.token.isCancelled {
+                let resolved = children.resolve(paths: pending, in: inventory)
+                var fallback: Set<String> = []
+                for path in pending {
+                    if let node = resolved[path], inventory.isDirectory(Int(node)),
+                       !inventory.flags(of: Int(node)).contains(.removed) {
+                        nodes.insert(node)
+                    } else if path != root, path.hasPrefix(prefix), let slash = path.lastIndex(of: "/") {
+                        // FSEvents can mention a child inside a newly arrived
+                        // tree without giving us its parent in the same batch.
+                        // Re-read the nearest known folder once for all of them.
+                        let parent = slash == path.startIndex ? "/" : String(path[..<slash])
+                        if parent != path { fallback.insert(parent) }
+                    } else {
+                        outcome.unresolved += 1
+                    }
                 }
+                pending = Array(fallback)
             }
             return nodes.sorted { depth(of: $0, in: inventory) < depth(of: $1, in: inventory) }
         }

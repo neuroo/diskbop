@@ -78,5 +78,10 @@ struct Breadcrumbs: View {
         }
         .buttonStyle(.plain)
         .disabled(isLast)
+        .contextMenu {
+            if let disk = model.selectedDisk, node > 0 {
+                ItemCommands(actions: ItemActions(model, disk, inventory, node), showsOpen: !isLast)
+            }
+        }
     }
 }

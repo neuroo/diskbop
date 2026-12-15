@@ -34,7 +34,9 @@ extension AppModel {
 
     /// Whether the agent — not the app — is keeping this disk current.
     func isAgentKeeping(_ disk: Disk) -> Bool {
-        settings.keepsIndexingWhileClosed && agent.isKeeping(disk.identity)
+        settings.keepsIndexingWhileClosed && disk.isWatching && !disk.arePausedFileUpdates
+            && !disk.volume.isEncrypted && !disk.isMap && disk.volume.isMounted
+            && agent.isKeeping(disk.identity)
     }
 
     /// Something changed in the index folder: the agent came or went, or it
@@ -44,8 +46,9 @@ extension AppModel {
         for disk in disks where disk.isWatching {
             if isAgentKeeping(disk) {
                 handOver(disk)
-            } else {
+            } else if disk.watcher == nil {
                 startWatching(disk)
+                catchUpWhileAway(disk)
             }
         }
         Task { await reloadIndexesFromAgent() }
@@ -57,6 +60,14 @@ extension AppModel {
     /// watching happen does not. Cancelling that because a background process
     /// turned up would take a progress bar off the screen mid-count.
     private func handOver(_ disk: Disk) {
+        if disk.isPassiveScan || !disk.pendingBatch.isEmpty {
+            stopFileUpdates(for: disk)
+            return
+        }
+        disk.replay?.cancel()
+        disk.replay = nil
+        disk.watchID = UUID()
+        disk.wantsReconciliation = false
         disk.watcher?.stop()
         disk.watcher = nil
         pendingChanges[disk.identity] = nil
@@ -73,7 +84,10 @@ extension AppModel {
     /// walking the tree again.
     func reloadIndexesFromAgent() async {
         for disk in disks where isAgentKeeping(disk) {
-            guard agent.hasNewerIndex(for: disk.identity) else { continue }
+            guard agent.hasNewerIndex(for: disk.identity), disk.scanToken == nil else { continue }
+            let scope = disk.scopeID
+            let revision = disk.inventory?.revision
+            let stamp = agent.entry(for: disk.identity)?.indexWrittenAt
             // The index this disk was loaded from at launch is often already
             // the agent's latest, and reading it again is a second copy of the
             // same columns for nothing.
@@ -83,13 +97,22 @@ extension AppModel {
                 continue
             }
             guard let url = AppSupport.indexFile(for: disk.identity.rawValue),
-                  let inventory = await ScanService.loadIndex(from: url) else { continue }
+                  let inventory = await ScanService.loadIndex(from: url), disk.includes(inventory) else {
+                continue
+            }
+            let children = await ScanService.childIndex(of: inventory)
+            guard disk.scopeID == scope, disk.scanToken == nil, isAgentKeeping(disk),
+                  disk.inventory?.revision == revision,
+                  agent.entry(for: disk.identity)?.indexWrittenAt == stamp
+            else { continue }
             agent.noteIndexLoaded(disk.identity)
-            let here = disk.inventory.map { $0.path(of: Int(query.scope)) }
+            let here = currentFolderPath(on: disk)
             disk.inventory = inventory
-            // Dropped rather than rebuilt, exactly as a refresh does: walking
-            // down is only needed by somebody actually looking at this disk.
-            disk.childIndex = nil
+            disk.childIndex = children
+            prepareTools(for: disk)
+            disk.lastSavedRevision = inventory.revision
+            disk.stoppedAtEntryLimit = inventory.stoppedEarly
+            disk.duplicatesOutOfDate = true
             leaveSiftIfRenumbered(disk)
             disk.twins = nil
             disk.filesUpdatedAt = agent.entry(for: disk.identity)?.indexWrittenAt ?? Date()
@@ -112,7 +135,10 @@ extension AppModel {
         } else {
             stopAgentBridge()
             agent.reload()
-            for disk in disks where disk.isWatching { startWatching(disk) }
+            for disk in disks where disk.isWatching && disk.watcher == nil {
+                startWatching(disk)
+                catchUpWhileAway(disk)
+            }
         }
     }
 

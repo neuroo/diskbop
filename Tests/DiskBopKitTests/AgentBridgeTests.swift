@@ -321,8 +321,7 @@ struct AgentBridgeTests {
     func theCardSaysWhoIsKeepingIt() throws {
         let scratch = try folder("card")
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let disk = Disk(volume: volume("Studio", at: nil))
-        disk.isWatching = true
+        let disk = mountedDisk(at: scratch, name: "Studio")
         disk.filesUpdatedAt = Date().addingTimeInterval(-3600)
 
         let (bridge, claim) = try bridge(in: scratch, status: AgentStatus(
@@ -343,6 +342,10 @@ struct AgentBridgeTests {
         #expect(line.contains("kept up to date in the background"))
         // The agent's stamp, not the app's hour-old one.
         #expect(!line.contains("hour"))
+
+        disk.volume = volume("Studio", at: nil)
+        #expect(!model.isAgentKeeping(disk))
+        #expect(model.filesFreshness(for: disk)?.contains("kept up to date") != true)
     }
 
     @Test("and one nobody is keeping says exactly what it said before")

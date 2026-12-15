@@ -27,6 +27,20 @@ enum ModelFixtures {
         setenv("CFFIXED_USER_HOME", scratch.path(percentEncoded: false), 1)
     }
 
+    /// Same filesystem move and all real identity checks. Test files never
+    /// enter the user's Trash or collide with something already there.
+    static func trash(in root: URL) -> TrashService.Destination {
+        { file in
+            let scope = root.standardizedFileURL.path
+            guard file.standardizedFileURL.path.hasPrefix(scope + "/") else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            let folder = root.appending(path: ".fixture-trash", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: file, to: folder.appending(path: UUID().uuidString))
+        }
+    }
+
     static func volume(_ name: String, at url: URL?, encrypted: Bool = false) -> DiscoveredVolume {
         DiscoveredVolume(
             identity: VolumeIdentity(uuid: name),
@@ -47,6 +61,18 @@ enum ModelFixtures {
         disk.accessURL = root
         disk.isWatching = true
         return disk
+    }
+
+    /// The Reel's set for a disk, built the way the screen builds it.
+    @MainActor
+    static func mediaSet(on disk: Disk, in model: AppModel) -> MediaSet {
+        guard let inventory = disk.inventory else { return MediaSet(items: []) }
+        return MediaSet.of(
+            inventory,
+            under: model.query.scope,
+            children: model.childIndex(for: disk),
+            table: disk.mediaTable
+        )
     }
 
     /// Adopts the disk *and* opens it, which is the state these tests are

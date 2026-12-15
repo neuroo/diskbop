@@ -10,7 +10,7 @@
 /// million entries to decide whether to draw one sentence, forty times a
 /// second. This is the same answer, built once.
 ///
-/// **Almost every disk has none of this**, and that case costs nothing: only
+/// Almost every disk has none of this, and that case costs nothing: only
 /// the file ids that actually take part in sharing are collected, and
 /// `cloneIDs` is empty on a disk with no clones and no hard links, so there is
 /// nothing to walk and nothing to hold.

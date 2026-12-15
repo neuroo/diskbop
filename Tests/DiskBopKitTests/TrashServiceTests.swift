@@ -23,17 +23,6 @@ struct TrashServiceTests {
         return selection.chosen
     }
 
-    private func emptyFromTrash(_ outcome: TrashOutcome) {
-        // Leaving test files in a real person's Trash would be rude.
-        guard let trash = try? FileManager.default.url(
-            for: .trashDirectory, in: .userDomainMask, appropriateFor: nil, create: false
-        ) else { return }
-        for path in outcome.moved {
-            let name = URL(filePath: path).lastPathComponent
-            try? FileManager.default.removeItem(at: trash.appending(path: name))
-        }
-    }
-
     @Test("chosen files go to the Trash and are reported")
     func movesToTrash() async throws {
         var fixture = try FixtureTree(name: "trash")
@@ -43,8 +32,7 @@ struct TrashServiceTests {
         let inventory = try DirectoryScanner.scan(root: fixture.root).get().inventory
 
         let chosen = items(inventory, names: ["diskbop-test-one.bin", "diskbop-test-two.bin"])
-        let outcome = await TrashService.move(chosen)
-        defer { emptyFromTrash(outcome) }
+        let outcome = await TrashService.move(chosen, using: ModelFixtures.trash(in: fixture.root))
 
         #expect(outcome.moved.count == 2)
         #expect(outcome.failures.isEmpty)
@@ -69,8 +57,7 @@ struct TrashServiceTests {
         // Someone kept working while the review screen was open.
         try fixture.file("diskbop-test-changed.bin", bytes: 900_000)
 
-        let outcome = await TrashService.move(chosen)
-        defer { emptyFromTrash(outcome) }
+        let outcome = await TrashService.move(chosen, using: ModelFixtures.trash(in: fixture.root))
 
         #expect(outcome.moved.count == 1)
         #expect(outcome.failures.count == 1)
@@ -93,7 +80,7 @@ struct TrashServiceTests {
             at: fixture.root.appending(path: "diskbop-test-vanished.bin")
         )
 
-        let outcome = await TrashService.move(chosen)
+        let outcome = await TrashService.move(chosen, using: ModelFixtures.trash(in: fixture.root))
         #expect(outcome.moved.isEmpty)
         #expect(outcome.failures.first?.reason == "It's no longer there.")
     }
@@ -111,8 +98,7 @@ struct TrashServiceTests {
         try FileManager.default.removeItem(at: fixture.root.appending(path: path))
         try fixture.file(path, bytes: 2048)
 
-        let outcome = await TrashService.move(chosen)
-        defer { emptyFromTrash(outcome) }
+        let outcome = await TrashService.move(chosen, using: ModelFixtures.trash(in: fixture.root))
         #expect(outcome.moved.isEmpty)
         #expect(outcome.failures.first?.reason == "A different file is at this location now.")
     }

@@ -29,12 +29,14 @@ set -euo pipefail
 
 SECONDS_TO_SAMPLE="${1:-60}"
 PROCESS="${2:-DiskBop}"
-PID="$(pgrep -x "$PROCESS" | head -1 || true)"
+PID="${DISKBOP_PID:-$(pgrep -x "$PROCESS" | head -1 || true)}"
+[[ "$SECONDS_TO_SAMPLE" =~ ^[1-9][0-9]*$ ]] || { echo "expected a positive duration" >&2; exit 2; }
 [[ -n "$PID" ]] || { echo "$PROCESS is not running" >&2; exit 1; }
 
-TOOL="${TMPDIR:-/tmp}/diskbop-rusage"
-if [[ ! -x "$TOOL" ]]; then
-	clang -O2 -o "$TOOL" -x c - <<'C'
+TOOL_DIR="$(mktemp -d)"
+TOOL="$TOOL_DIR/diskbop-rusage"
+trap 'rm -f "$TOOL"; rmdir "$TOOL_DIR"' EXIT
+clang -O2 -o "$TOOL" -x c - <<'C'
 #include <libproc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +63,6 @@ int main(int argc, char **argv) {
 	return 0;
 }
 C
-fi
 
 read -r CPU_NS INTERRUPT_WAKEUPS IDLE_WAKEUPS CYCLES INSTRUCTIONS ENERGY_NJ \
 	< <("$TOOL" "$PID" "$SECONDS_TO_SAMPLE")

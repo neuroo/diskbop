@@ -26,10 +26,12 @@ struct ChangeRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Toggle("", isOn: Binding(get: { isChosen }, set: { _ in onToggle() }))
-                .toggleStyle(.checkbox)
-                .labelsHidden()
-                .disabled(node == nil)
+            Toggle("Add to the review list", isOn: Binding(
+                get: { isChosen },
+                set: { _ in onToggle() }
+            ))
+            .toggleStyle(.tickBox)
+            .disabled(node == nil)
                 .help("Add to the review list. Nothing is moved until you say so.")
 
             Image(systemName: symbol)

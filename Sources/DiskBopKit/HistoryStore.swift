@@ -16,7 +16,7 @@ import DiskBopCore
 ///   pins.json
 /// ```
 ///
-/// **Nothing here is ever written for an encrypted disk.** A history is a list
+/// Nothing here is ever written for an encrypted disk. A history is a list
 /// of folder names and sizes over time; leaving one behind after the disk is
 /// locked would defeat the point of locking it, by the same rule that keeps
 /// its index out of a file. Encrypted disks keep their history in memory while
@@ -65,13 +65,8 @@ enum HistoryStore {
 
     /// One file per local day. A second snapshot on the same day replaces the
     /// first, so "yesterday" means the last look DiskBop had at yesterday.
-    static func save(_ snapshot: DirectorySnapshot, for identity: VolumeIdentity) {
-        guard let days = daysDirectory(for: identity) else { return }
-        let name = dayFormatter.string(from: snapshot.takenAt) + ".hst"
-        try? snapshot.encoded().write(to: days.appending(path: name), options: .atomic)
-        // A pinned day is never retained away, so retention has to be told
-        // which days those are every time it runs.
-        retain(for: identity, pins: Set(loadPins(for: identity).map(\.day)))
+    static func snapshotFile(_ day: Date, for identity: VolumeIdentity) -> URL? {
+        daysDirectory(for: identity)?.appending(path: dayFormatter.string(from: day) + ".hst")
     }
 
     /// The days on disk, newest first, without reading them.
@@ -87,9 +82,8 @@ enum HistoryStore {
     }
 
     static func loadSnapshot(_ day: Date, for identity: VolumeIdentity) -> DirectorySnapshot? {
-        guard let days = daysDirectory(for: identity) else { return nil }
-        let url = days.appending(path: dayFormatter.string(from: day) + ".hst")
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let url = snapshotFile(day, for: identity),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         return DirectorySnapshot(decoding: data)
     }
 
@@ -138,10 +132,14 @@ enum HistoryStore {
         return (try? JSONDecoder().decode([Pin].self, from: data)) ?? []
     }
 
-    static func save(_ pins: [Pin], for identity: VolumeIdentity) {
-        guard let url = pinsFile(for: identity) else { return }
-        guard let data = try? JSONEncoder().encode(pins) else { return }
-        try? data.write(to: url, options: .atomic)
+    @discardableResult
+    static func save(_ pins: [Pin], for identity: VolumeIdentity) -> Bool {
+        guard let url = pinsFile(for: identity),
+              let data = try? JSONEncoder().encode(pins) else { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     // MARK: - The change ring
@@ -216,6 +214,9 @@ enum HistoryStore {
     }
 
     static func size(ofTreeAt url: URL) -> Int64 {
+        guard let info = try? url.resourceValues(forKeys: [.isDirectoryKey, .totalFileAllocatedSizeKey])
+        else { return 0 }
+        if info.isDirectory != true { return Int64(info.totalFileAllocatedSize ?? 0) }
         guard let enumerator = FileManager.default.enumerator(
             at: url, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]
         ) else { return 0 }
@@ -228,26 +229,42 @@ enum HistoryStore {
     }
 }
 
-/// Writes to a disk's change log, one at a time.
-///
-/// Two ways of writing that file share it: an append seeks to the end and adds
-/// what just happened, and a trim replaces the whole thing atomically. Both
-/// were started as detached tasks, one per refresh, with nothing keeping them
-/// in order — so on a disk being written to, an append could land inside a
-/// rewrite and take records with it.
-///
-/// One actor for every disk rather than one each. These writes are kilobytes
-/// and seconds apart; the ordering is the point, not the parallelism.
-actor HistoryWriter {
+/// Enqueue writes in the order the model accepted them. A forget operation
+/// is a barrier. A slow append cannot recreate a file after Forget returns.
+enum HistoryWriter {
+    private static let writes = DispatchQueue(label: "info.neuroo.DiskBop.history", qos: .utility)
 
-    static let shared = HistoryWriter()
-
-    func append(
+    static func append(
         _ changes: [FileChange],
         to log: ChangeLog,
         trimmed: Bool,
         for identity: VolumeIdentity
     ) {
-        HistoryStore.append(changes, to: log, trimmed: trimmed, for: identity)
+        writes.async { HistoryStore.append(changes, to: log, trimmed: trimmed, for: identity) }
+    }
+
+    static func save(_ log: CapacityLog, for identity: VolumeIdentity) {
+        writes.async { HistoryStore.save(log, for: identity) }
+    }
+
+    /// Enqueue behind any previous writes. Read a consistent byte snapshot
+    /// here but decode its records on the waiting task's executor.
+    static func readChanges(for identity: VolumeIdentity) async -> ChangeLog {
+        let data: Data? = await withCheckedContinuation { continuation in
+            writes.async {
+                let bytes = HistoryStore.changeLogFile(for: identity).flatMap { try? Data(contentsOf: $0) }
+                continuation.resume(returning: bytes)
+            }
+        }
+        guard !Task.isCancelled, let data else { return ChangeLog() }
+        return ChangeLog(decoding: data)
+    }
+
+    static func forget(_ identity: VolumeIdentity) {
+        writes.sync { HistoryStore.forget(identity) }
+    }
+
+    static func forgetEverything() {
+        writes.sync { HistoryStore.forgetEverything() }
     }
 }

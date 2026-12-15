@@ -53,6 +53,16 @@ final class DirectoryHandle: @unchecked Sendable {
         return .success(DirectoryHandle(descriptor: descriptor))
     }
 
+    /// Called only when a directory named exactly Data is seen in a
+    /// startup-disk walk. The mount point's listed ID differs from the ID
+    /// obtained after opening it, so compare the parent directory instead.
+    var isSystemVolumes: Bool {
+        var parent = stat()
+        var volumes = stat()
+        return fstat(descriptor, &parent) == 0 && lstat("/System/Volumes", &volumes) == 0
+            && parent.st_dev == volumes.st_dev && parent.st_ino == volumes.st_ino
+    }
+
     /// The device this directory lives on, so the scan can stop at a mount
     /// point instead of wandering into another volume and counting it here.
     var deviceID: Int32? {

@@ -105,7 +105,10 @@ public struct DirectorySnapshot: Sendable, Equatable {
 
     public func encoded() -> Data {
         var data = Data()
-        data.reserveCapacity(folders.count * 48 + 128)
+        // The v1 layout has 44 fixed bytes, a UTF-8 root path, 44 bytes per
+        // record and one names section. Write both sections into the same allocation.
+        let namesSize = folders.reduce(0) { $0 + $1.name.utf8.count }
+        data.reserveCapacity(44 + rootPath.utf8.count + folders.count * 44 + namesSize)
         data.appendRaw(Self.magic)
         data.appendRaw(UInt32(1))
         data.appendRaw(takenAt.timeIntervalSinceReferenceDate)
@@ -113,7 +116,7 @@ public struct DirectorySnapshot: Sendable, Equatable {
         data.appendString(rootPath)
         data.appendRaw(UInt32(folders.count))
 
-        var names = Data()
+        var nameOffset = 0
         for folder in folders {
             data.appendRaw(folder.fileID)
             data.appendRaw(folder.parentFileID)
@@ -121,13 +124,18 @@ public struct DirectorySnapshot: Sendable, Equatable {
             data.appendRaw(folder.logicalSize)
             data.appendRaw(folder.descendants)
             data.appendRaw(folder.flags)
-            let bytes = Array(folder.name.utf8)
-            data.appendRaw(UInt32(names.count))
-            data.appendRaw(UInt16(min(bytes.count, Int(UInt16.max))))
-            names.append(contentsOf: bytes)
+            let length = folder.name.utf8.count
+            data.appendRaw(UInt32(nameOffset))
+            data.appendRaw(UInt16(clamping: length))
+            nameOffset += length
         }
-        data.appendRaw(UInt32(names.count))
-        data.append(names)
+        data.appendRaw(UInt32(nameOffset))
+        for folder in folders {
+            let bytes = folder.name.utf8
+            if bytes.withContiguousStorageIfAvailable({ data.append($0) }) == nil {
+                data.append(contentsOf: bytes)
+            }
+        }
         data.appendRaw(data.withUnsafeBytes(Checksum.of))
         return data
     }

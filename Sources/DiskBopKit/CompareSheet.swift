@@ -44,7 +44,7 @@ struct CompareSheet: View {
             }
 
             Text("Matched by name, size and date. A file that was renamed or saved "
-                + "again counts as different.")
+                + "again counts as different. File visibility settings apply when you open a list.")
                 .font(.system(size: 11))
                 .foregroundStyle(Palette.inkFaint)
                 .fixedSize(horizontal: false, vertical: true)
@@ -69,18 +69,33 @@ struct CompareSheet: View {
             }
         }
         .labelsHidden()
-        .onChange(of: otherIdentity) { _, identity in
-            guard let identity else {
-                comparison = nil
-                return
-            }
-            compare(against: identity)
-        }
+        .task(id: selection) { await compare() }
+    }
+
+    private struct Selection: Equatable {
+        let other: VolumeIdentity?
+        let left: UInt64?
+        let right: UInt64?
+        let lowMemory: Bool
+    }
+
+    private var selection: Selection {
+        let other = candidates.first { $0.identity == otherIdentity }
+        return Selection(
+            other: otherIdentity,
+            left: disk.inventory?.revision,
+            right: other?.inventory?.revision,
+            lowMemory: model.underMemoryPressure
+        )
     }
 
     @ViewBuilder
     private var figures: some View {
-        if isWorking {
+        if model.underMemoryPressure {
+            Text("Comparison paused while your Mac is low on memory.")
+                .font(.system(size: 12))
+                .foregroundStyle(Palette.inkSoft)
+        } else if isWorking {
             Text("Comparing…")
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.inkSoft)
@@ -129,30 +144,25 @@ struct CompareSheet: View {
         .buttonStyle(.plain)
     }
 
-    private func compare(against identity: VolumeIdentity) {
-        guard let mine = disk.inventory,
-              let other = candidates.first(where: { $0.identity == identity }),
+    private func compare() async {
+        let wanted = selection
+        comparison = nil
+        isWorking = false
+        guard !Task.isCancelled, !wanted.lowMemory, let mine = disk.inventory,
+              let other = candidates.first(where: { $0.identity == wanted.other }),
               let theirs = other.inventory else { return }
         isWorking = true
-        let myName = disk.volume.name
-        let theirName = other.volume.name
-        Task {
-            // Off the main actor: two indexes of three million entries is real
-            // work, and the window stays alive while it happens.
-            let result = await Task.detached(priority: .userInitiated) {
-                Twins.compare(mine, named: myName, with: theirs, named: theirName)
-            }.value
-            comparison = result
-            isWorking = false
-        }
+        let result = await ComparisonWorker.shared.compare(
+            mine, named: disk.volume.name, with: theirs, named: other.volume.name
+        )
+        guard !Task.isCancelled, wanted == selection else { return }
+        comparison = result
+        isWorking = false
     }
 
     private func open(_ disk: Disk, against other: VolumeIdentity?, wanting: FileQuery.Elsewhere) {
-        model.select(.disk(disk.identity))
-        var query = FileQuery()
-        query.elsewhere = wanting
-        model.query = query
-        model.runQuery()
+        guard let other else { return }
+        model.openComparison(disk, against: other, wanting: wanting)
         dismiss()
     }
 }

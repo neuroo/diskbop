@@ -71,6 +71,8 @@ public struct FileQuery: Sendable, Equatable {
     }
 
     public var elsewhere: Elsewhere = .any
+    /// When a list is opened from Compare, only the chosen counterpart counts.
+    public var comparisonDisk: VolumeIdentity?
     public var sort: Sort = .largestFirst
     public var searchText: String = ""
     public var includeHidden = false

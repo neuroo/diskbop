@@ -146,6 +146,7 @@ struct InventoryDiffTests {
         defer { fixture.remove() }
         try fixture.grow(directories: 12, filesPerDirectory: 4, bytes: 2048)
         try fixture.file("Packages/Thing.app/Contents/one.bin", bytes: 50_000)
+        try fixture.file("Été/写真/📁 Album du week-end/test.jpg", bytes: 7_000)
 
         let snapshot = DirectorySnapshot(of: try scan(fixture))
         let restored = try #require(DirectorySnapshot(decoding: snapshot.encoded()))

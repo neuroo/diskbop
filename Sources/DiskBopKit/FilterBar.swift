@@ -132,19 +132,24 @@ struct FilterBar: View {
 
     /// Where else this file turns up. The wording says what is compared,
     /// every time it is offered.
+    private var elsewhereLabel: String {
+        guard let other = model.query.comparisonDisk else { return model.query.elsewhere.label }
+        let name = model.disks.first(where: { $0.identity == other })?.volume.name ?? "other disk"
+        return model.query.elsewhere == .nowhereElse ? "No match on \(name)" : "Also on \(name)"
+    }
+
     private var elsewhereMenu: some View {
         FilterMenu(
             title: "Elsewhere",
-            value: model.query.elsewhere.label,
+            value: elsewhereLabel,
             isActive: model.query.elsewhere != .any
         ) {
             ForEach(FileQuery.Elsewhere.allCases, id: \.self) { rule in
-                choice(rule.label, isOn: model.query.elsewhere == rule) {
+                let selected = model.query.comparisonDisk == nil && model.query.elsewhere == rule
+                choice(rule.label, isOn: selected) {
                     model.query.elsewhere = rule
-                    Task {
-                        await model.prepareTwins()
-                        model.runQuery()
-                    }
+                    model.query.comparisonDisk = nil
+                    model.runQuery()
                 }
             }
             Divider()

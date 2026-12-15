@@ -314,9 +314,12 @@ struct MediaView: View {
         opened = key
         await filter()
         guard !Task.isCancelled, key == setKey else { return }
-        await model.prepareTwins()
+        guard !page.set.items.isEmpty else { return }
+        let others = await model.prepareTwins(for: .onAnotherDisk, on: disk.identity)
         guard !Task.isCancelled, key == setKey else { return }
-        let details = await page.details(in: inventory, disk: disk.identity, twins: model.twinIndex)
+        let details = await page.details(
+            in: inventory, disk: disk.identity, twins: others ?? Twins.Index(tables: [])
+        )
         guard !Task.isCancelled, key == setKey else { return }
         counts = details.counts
         elsewhere = details.elsewhere

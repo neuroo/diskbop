@@ -145,6 +145,16 @@ struct TwinsTests {
         #expect(names(.onThisDisk) == ["shared-here.mov"])
         #expect(names(.nowhereElse).contains("mine-only.mov"))
         #expect(!names(.nowhereElse).contains("shared.mov"))
+
+        let media = MediaSet.of(left, children: ChildIndex(left))
+        var query = MediaQuery()
+        query.lens = .alsoElsewhere
+        #expect(media.counts(in: left, twins: index, disk: here)[.alsoElsewhere] == 1)
+        let matches = media.run(query, in: left, twins: index, disk: here)
+        #expect(matches.items.map(\.name) == ["shared.mov"])
+        let local = Twins.Index(tables: [table(left, here)])
+        #expect(media.counts(in: left, twins: local, disk: here)[.alsoElsewhere] == 0)
+        #expect(media.run(query, in: left, twins: local, disk: here).items.isEmpty)
     }
 }
 

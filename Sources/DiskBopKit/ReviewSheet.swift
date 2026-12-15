@@ -26,7 +26,7 @@ struct ReviewSheet: View {
         let selection: UInt64
         let scope: UUID
         let inventory: UInt64?
-        let twins: Bool
+        let twins: [VolumeIdentity]
     }
 
     private var version: Version {
@@ -34,7 +34,7 @@ struct ReviewSheet: View {
             selection: model.review.revision,
             scope: disk.scopeID,
             inventory: disk.inventory?.revision,
-            twins: disk.twins != nil
+            twins: model.disks.compactMap { $0.twins?.disk }
         )
     }
 
@@ -45,7 +45,7 @@ struct ReviewSheet: View {
             children: disk.childIndex,
             identity: disk.identity,
             name: disk.volume.name,
-            twins: disk.twins == nil ? nil : model.twinIndex
+            twins: wanted.twins.isEmpty ? nil : model.twinIndex
         )
         let answer = await job.run(model.review.chosen)
         guard !Task.isCancelled, wanted == version else { return }

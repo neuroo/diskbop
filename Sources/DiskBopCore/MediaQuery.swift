@@ -123,9 +123,15 @@ extension MediaSet {
         let disk: VolumeIdentity?
         let inventory: Inventory
 
-        func hasTwin(_ node: Int32) -> Bool {
+        init(twins: Twins.Index?, disk: VolumeIdentity?, inventory: Inventory) {
+            self.disk = disk
+            self.inventory = inventory
+            self.twins = disk.flatMap { twins?.hasOtherDisk(than: $0) == true ? twins : nil }
+        }
+
+        func hasOtherCopy(_ node: Int32) -> Bool {
             guard let twins, let disk else { return false }
-            return twins.hasTwin(Int(node), in: inventory, on: disk)
+            return twins.matches(.onAnotherDisk, node: Int(node), in: inventory, on: disk)
         }
     }
 
@@ -154,7 +160,7 @@ extension MediaSet {
         case .onlyInCloud:
             item.isCloudOnly
         case .alsoElsewhere:
-            elsewhere.hasTwin(item.node)
+            elsewhere.hasOtherCopy(item.node)
         case .notLookedAt:
             item.entry?.wasLookedAt != true
         }
@@ -220,7 +226,7 @@ extension MediaSet {
             }
             if item.isCloudOnly { cloud += 1 }
             if item.entry?.wasLookedAt != true { unseen += 1 }
-            if elsewhere.hasTwin(item.node) { matched += 1 }
+            if elsewhere.hasOtherCopy(item.node) { matched += 1 }
         }
 
         counts[.videos] = videos

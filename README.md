@@ -48,6 +48,11 @@ rectangle opens its list. It cannot be trashed as a group.
 of eligible local files when you start a check. Saved disk maps can be opened
 and searched without the original disk. Treat an exported map as private.
 
+**Compare** uses the two disks you pick. Choose a total to open the matching
+files and see the other disk’s name in the **Elsewhere** filter. A match means
+the name, size and modification date agree. Check the contents before relying
+on a copy, especially when looking at a saved list from a disconnected disk.
+
 ## AI & coding
 
 Choose **AI & coding** or press **⌘8**. An existing scan can reveal storage

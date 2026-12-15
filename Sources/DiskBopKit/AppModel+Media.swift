@@ -268,7 +268,7 @@ extension AppModel {
     nonisolated static func elsewhere(
         _ event: MediaEvents.Event, inventory: Inventory, disk: VolumeIdentity, index: Twins.Index
     ) -> String? {
-        guard index.diskCount > 1 else { return nil }
+        guard index.hasOtherDisk(than: disk) else { return nil }
 
         /// One other disk, and how much of this event is on it.
         struct Elsewhere {

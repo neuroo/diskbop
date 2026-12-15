@@ -282,48 +282,6 @@ extension AppModel {
 
     var canGoUp: Bool { trail.count > 1 }
 
-    /// Every disk DiskBop can currently compare against.
-    ///
-    /// Built lazily, the first time anything asks about twins, and dropped
-    /// when an index changes. A disconnected disk takes part through its saved
-    /// index; an encrypted one only while it is unlocked.
-    var twinIndex: Twins.Index {
-        Twins.Index(tables: disks.compactMap(\.twins))
-    }
-
-    /// What to say about a row that turns up elsewhere, or `nil`. Costs
-    /// nothing until the tables exist, so an ordinary list never pays for it.
-    func twinPhrase(for node: Int32) -> String? {
-        guard let disk = selectedDisk, disk.twins != nil, let inventory = disk.inventory,
-              node > 0, Int(node) < inventory.count else {
-            return nil
-        }
-        return ReviewCheck(
-            inventory: inventory,
-            children: disk.childIndex,
-            identity: disk.identity,
-            name: disk.volume.name,
-            twins: twinIndex
-        ).twinPhrase(for: node)
-    }
-
-    /// Builds the tables the Elsewhere filter needs, off the main thread.
-    func prepareTwins() async {
-        for disk in disks where disk.twins == nil {
-            guard let inventory = disk.inventory else { continue }
-            let scope = disk.scopeID
-            let table = await ScanService.twinTable(
-                of: inventory,
-                disk: disk.identity,
-                diskName: disk.volume.name,
-                lastSeen: disk.volume.isMounted ? nil : disk.lastSeen
-            )
-            guard !Task.isCancelled, disk.inventory?.revision == inventory.revision,
-                  disk.scopeID == scope else { continue }
-            disk.twins = table
-        }
-    }
-
     /// Opens the folder something used to be in. The file itself is gone; the
     /// place it was is the useful thing left to offer.
     func reveal(parentOf record: FileChange) {

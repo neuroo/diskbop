@@ -24,7 +24,8 @@ struct ReelTests {
         let events = MediaEvents.of(set, in: inventory, table: disk.mediaTable)
         let event = try #require(events.first { $0.grouping == .run })
 
-        // The sample's second disk holds the same tree, so every item matches.
+        // Only the other disk needs a table, even when every item matches.
+        disk.twins = nil
         let sentence = try #require(model.elsewhereSentence(for: event, on: disk))
         #expect(sentence.hasPrefix("All \(event.count) are also on "))
         #expect(sentence.contains("last seen"))

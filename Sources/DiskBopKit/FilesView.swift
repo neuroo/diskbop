@@ -73,6 +73,7 @@ struct FilesView: View {
     /// for itself. Results are kept and stay visible; what changes is that
     /// they are labelled as what they are.
     private var notice: String? {
+        if model.tab == .files, let issue = model.queryIssue { return issue }
         if disk.waitingForMemory {
             return "File updates are on hold while your Mac is low on memory."
         }

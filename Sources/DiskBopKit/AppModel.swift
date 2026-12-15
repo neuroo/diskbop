@@ -80,6 +80,7 @@ final class AppModel {
     var query = FileQuery()
     var results = QueryResults.none
     var isQuerying = false
+    var queryIssue: String?
     var queryPage = 0
     @ObservationIgnored var queryTask: Task<Void, Never>?
     @ObservationIgnored var pageCursors: [Int32] = []

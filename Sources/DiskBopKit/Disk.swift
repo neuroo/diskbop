@@ -49,7 +49,10 @@ final class Disk: Identifiable {
     var capacity: CapacityReading?
     var inventory: Inventory? {
         didSet {
-            if oldValue?.revision != inventory?.revision { invalidateTools() }
+            if oldValue?.revision != inventory?.revision {
+                twins = nil
+                invalidateTools()
+            }
         }
     }
 

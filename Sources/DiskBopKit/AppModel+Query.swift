@@ -12,7 +12,7 @@ struct FilePage: Sendable {
     let children: ChildIndex?
     let query: FileQuery
     let disk: VolumeIdentity
-    let twins: Twins.Index?
+    var twins: Twins.Index?
     let after: Int32?
     let now: Date
 
@@ -80,6 +80,7 @@ extension AppModel {
 
     func runQuery() {
         cancelFileQuery()
+        queryIssue = nil
         guard let disk = selectedDisk, let inventory = disk.inventory else {
             results = .none
             trail = [0]
@@ -104,7 +105,7 @@ extension AppModel {
             children: disk.childIndex.flatMap { $0.accounts(for: inventory) ? $0 : nil },
             query: query,
             disk: disk.identity,
-            twins: query.elsewhere == .any ? nil : twinIndex,
+            twins: nil,
             after: pageCursors.last,
             now: queryDate
         )
@@ -112,15 +113,34 @@ extension AppModel {
             display(page.read(), on: disk)
             return
         }
+        readInBackground(page, on: disk)
+    }
+
+    private func readInBackground(_ page: FilePage, on disk: Disk) {
         // Never show the old results under new criteria, or accept a key
         // command for a node that belonged to the previous inventory.
         results = .none
         focusedNode = nil
         isQuerying = true
         queryTask = Task(priority: .userInitiated) { [weak self, weak disk] in
-            guard !Task.isCancelled else { return }
-            let output = await page.readInBackground()
             guard let self, !Task.isCancelled else { return }
+            var request = page
+            if page.query.elsewhere != .any {
+                request.twins = await self.prepareTwins(
+                    for: page.query.elsewhere, on: page.disk, against: page.query.comparisonDisk
+                )
+                guard !Task.isCancelled else { return }
+                guard request.twins != nil else {
+                    self.queryTask = nil
+                    self.isQuerying = false
+                    self.queryIssue = self.underMemoryPressure
+                        ? "Comparison paused while your Mac is low on memory. Try again later."
+                        : "The other disk’s file list changed or is unavailable. Try comparing again."
+                    return
+                }
+            }
+            let output = await request.readInBackground()
+            guard !Task.isCancelled else { return }
             self.queryTask = nil
             self.isQuerying = false
             guard let disk, self.selectedDisk === disk, self.query == page.query,

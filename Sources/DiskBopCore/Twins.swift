@@ -128,9 +128,8 @@ public struct Twins: Sendable {
 
     /// Every entry's fingerprint, one at a time, in node order.
     ///
-    /// The one hashing pass in this file. The twins table consumes it straight
-    /// rather than through an array, and everything else asks
-    /// `fingerprints(of:)` for one.
+    /// Comparisons stream the entries. The table builder uses the same pass
+    /// to produce a dense column for its fill loop.
     static func forEachFingerprint(of inventory: Inventory, _ body: (Int, UInt64) -> Void) {
         let flagColumn = inventory.flags
         let offsetColumn = inventory.nameOffset
@@ -205,6 +204,12 @@ public struct Twins: Sendable {
             firstNode = first
         }
 
+        /// A filter only needs existence. Even thousands of copies cost one lookup.
+        fileprivate func contains(_ fingerprint: UInt64, excluding node: Int?) -> Bool {
+            guard let first = firstNode.node(for: fingerprint) else { return false }
+            return Int(first) != node || repeats[fingerprint] != nil
+        }
+
         public func nodes(matching fingerprint: UInt64) -> [Int32] {
             if let many = repeats[fingerprint] { return many }
             guard let one = firstNode.node(for: fingerprint) else { return [] }
@@ -244,27 +249,31 @@ public struct Twins: Sendable {
         with right: Inventory,
         named rightName: String
     ) -> Comparison {
-        let rightPrints = prints(of: right)
+        // A zero count marks a fingerprint as shared. Keep the key so every
+        // subsequent copy on the left still counts, without a second hash set.
+        var rightPrints: [UInt64: (bytes: Int64, items: Int)] = [:]
+        rightPrints.reserveCapacity(fingerprintableCount(in: right))
+        forEachFingerprint(of: right) { node, print in
+            guard print != 0 else { return }
+            let existing = rightPrints[print] ?? (0, 0)
+            rightPrints[print] = (existing.bytes + right.allocatedSize[node], existing.items + 1)
+        }
         var onlyLeft = (bytes: Int64(0), items: 0)
         var shared = (bytes: Int64(0), items: 0)
-        var seen: Set<UInt64> = []
-
-        let leftPrints = fingerprints(of: left)
-        for node in 1..<left.count where leftPrints[node] != 0 {
-            let print = leftPrints[node]
-            let size = left.allocatedSize[node]
-            if rightPrints[print] != nil {
-                shared.bytes += size
+        forEachFingerprint(of: left) { node, print in
+            guard print != 0 else { return }
+            if let index = rightPrints.index(forKey: print) {
+                shared.bytes += left.allocatedSize[node]
                 shared.items += 1
-                seen.insert(print)
+                rightPrints.values[index] = (0, 0)
             } else {
-                onlyLeft.bytes += size
+                onlyLeft.bytes += left.allocatedSize[node]
                 onlyLeft.items += 1
             }
         }
 
         var onlyRight = (bytes: Int64(0), items: 0)
-        for (print, side) in rightPrints where !seen.contains(print) {
+        for side in rightPrints.values {
             onlyRight.bytes += side.bytes
             onlyRight.items += side.items
         }
@@ -276,17 +285,6 @@ public struct Twins: Sendable {
         )
     }
 
-    private static func prints(of inventory: Inventory) -> [UInt64: (bytes: Int64, items: Int)] {
-        var found: [UInt64: (bytes: Int64, items: Int)] = [:]
-        found.reserveCapacity(inventory.count / 2)
-        let prints = fingerprints(of: inventory)
-        for node in 1..<inventory.count where prints[node] != 0 {
-            let existing = found[prints[node]] ?? (0, 0)
-            found[prints[node]] = (existing.bytes + inventory.allocatedSize[node], existing.items + 1)
-        }
-        return found
-    }
-
     /// Every disk DiskBop has an index for, searched together.
     public struct Index: Sendable {
         private let tables: [Table]
@@ -296,6 +294,10 @@ public struct Twins: Sendable {
         }
 
         public var diskCount: Int { tables.count }
+
+        public func hasOtherDisk(than disk: VolumeIdentity) -> Bool {
+            tables.contains { $0.disk != disk }
+        }
 
         /// Everywhere else this file appears. The file itself is excluded, and
         /// so is any other name for the same bytes on the same disk.
@@ -321,7 +323,8 @@ public struct Twins: Sendable {
         }
 
         public func hasTwin(_ node: Int, in inventory: Inventory, on disk: VolumeIdentity) -> Bool {
-            !sightings(of: node, in: inventory, on: disk).isEmpty
+            guard let print = Twins.fingerprint(of: node, in: inventory) else { return false }
+            return tables.contains { $0.contains(print, excluding: $0.disk == disk ? node : nil) }
         }
 
         /// Whether a row passes the Elsewhere filter.
@@ -332,13 +335,14 @@ public struct Twins: Sendable {
             on disk: VolumeIdentity
         ) -> Bool {
             guard rule != .any else { return true }
-            let sightings = sightings(of: node, in: inventory, on: disk)
-            switch rule {
-            case .any: return true
-            case .onAnotherDisk: return sightings.contains { $0.disk != disk }
-            case .onThisDisk: return sightings.contains { $0.disk == disk }
-            case .nowhereElse: return sightings.isEmpty
+            guard let print = Twins.fingerprint(of: node, in: inventory), print != 0 else { return false }
+            for table in tables {
+                let local = table.disk == disk
+                if rule == .onAnotherDisk && local { continue }
+                if rule == .onThisDisk && !local { continue }
+                if table.contains(print, excluding: local ? node : nil) { return rule != .nowhereElse }
             }
+            return rule == .nowhereElse
         }
     }
 
@@ -380,8 +384,8 @@ public struct Twins: Sendable {
 /// Fingerprint to node, one slot to a cache line.
 ///
 /// Open-addressed and indexed by the fingerprint's own low bits, because a
-/// `Dictionary` would pay Swift to hash a value that is already a hash. Half
-/// the slots stay empty, so almost every lookup is one probe.
+/// dictionary would hash a value that is already a hash. At most
+/// two thirds of the slots are filled so linear probing stays cheap.
 ///
 /// What it costs is memory rather than arithmetic: a million entries land in
 /// random slots, and slot width decides how much of the table a probe drags
@@ -413,7 +417,7 @@ struct FingerprintTable: Sendable {
     /// megabytes of empty table.
     init(sizedFor wanted: Int) {
         var capacity = 16
-        while capacity < wanted * 2 { capacity <<= 1 }
+        while capacity < wanted + (wanted + 1) / 2 { capacity <<= 1 }
         slots = [Slot](repeating: Slot(), count: capacity)
         mask = capacity - 1
     }
@@ -435,7 +439,7 @@ struct FingerprintTable: Sendable {
                 let fingerprint = prints[node]
                 guard fingerprint != 0 else { continue }
                 var at = Int(truncatingIfNeeded: fingerprint) & mask
-                // Bounded, though half the table is empty by construction:
+                // Bounded even though the table has spare capacity:
                 // the size comes from counting one column and the fill from
                 // hashing another, and if those two ever disagreed this loop
                 // would spin forever in front of somebody. Giving up costs at

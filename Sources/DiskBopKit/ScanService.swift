@@ -78,21 +78,6 @@ enum ScanService {
         }
     }
 
-    static func twinTable(
-        of inventory: Inventory,
-        disk: VolumeIdentity,
-        diskName: String,
-        lastSeen: Date?
-    ) async -> Twins.Table {
-        await withCheckedContinuation { continuation in
-            run(named: "twins") {
-                continuation.resume(returning: Twins.Table(
-                    of: inventory, disk: disk, diskName: diskName, lastSeen: lastSeen
-                ))
-            }
-        }
-    }
-
     static func loadIndex(from url: URL) async -> Inventory? {
         await withCheckedContinuation { continuation in
             run(named: "load-index") {
@@ -141,5 +126,24 @@ enum ScanService {
         _ body: @escaping @Sendable () -> Void
     ) {
         ScanThread.start(name, quality: quality, body)
+    }
+}
+
+/// Keep rapid changes of disk or filter from building several large tables
+/// at once. Superseded requests leave the queue without starting work.
+actor ComparisonWorker {
+    static let shared = ComparisonWorker()
+
+    func table(
+        of inventory: Inventory, disk: VolumeIdentity, name: String, lastSeen: Date?
+    ) -> Twins.Table? {
+        guard !Task.isCancelled else { return nil }
+        return Twins.Table(of: inventory, disk: disk, diskName: name, lastSeen: lastSeen)
+    }
+
+    func compare(_ left: Inventory, named name: String, with right: Inventory, named other: String)
+        -> Twins.Comparison? {
+        guard !Task.isCancelled else { return nil }
+        return Twins.compare(left, named: name, with: right, named: other)
     }
 }

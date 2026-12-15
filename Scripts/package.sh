@@ -9,7 +9,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source Scripts/version.sh
-diskbop_parse_version "${DISKBOP_VERSION:-$(tr -d '[:space:]' < VERSION)}"
+diskbop_parse_version "${DISKBOP_VERSION:-$(cat VERSION)}"
 
 APP="dist/DiskBop.app"
 [[ -d "$APP" ]] || { echo "no $APP -- run Scripts/build-app.sh first" >&2; exit 1; }

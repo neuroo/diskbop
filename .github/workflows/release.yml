@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "CalVer version to build, e.g. 2026.09.11"
+        description: "Prepare a draft for the version in VERSION, e.g. 2026.12.15"
         required: true
 
 # Scoped to the job rather than the workflow, and read-only by default.
@@ -15,12 +15,12 @@ permissions:
 
 # Two runs of the same tag would race to create the same release.
 concurrency:
-  group: release-${{ github.ref }}
+  group: diskbop-releases
   cancel-in-progress: false
 
 jobs:
   release:
-    name: Build and publish
+    name: Build and verify release
     runs-on: macos-15
     # Configure the release environment with the repository's signing credentials.
     environment: release
@@ -56,14 +56,16 @@ jobs:
           # The tag is the source of truth, but a VERSION file that disagrees
           # means someone forgot Scripts/bump-version.sh, and the About window
           # would ship the wrong number.
-          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          FILE_VERSION="$(cat VERSION)"
           if [[ "$FILE_VERSION" != "$VERSION" ]]; then
             echo "::error::VERSION file says $FILE_VERSION but this release is $VERSION. Run Scripts/bump-version.sh and commit before tagging."
             exit 1
           fi
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+
+      - name: Check release behavior
+        run: Scripts/test-release.sh
 
       - name: Verify the lockfile
         run: swift build --only-use-versions-from-resolved-file
@@ -129,75 +131,15 @@ jobs:
           DISKBOP_VERSION: ${{ steps.version.outputs.version }}
         run: Scripts/package.sh
 
-      # Once releases are immutable a bad asset cannot be replaced, only
-      # superseded. Everything worth checking is checked before publishing.
-      - name: Verify the artifacts
-        env:
-          DISKBOP_VERSION: ${{ steps.version.outputs.version }}
-        run: Scripts/verify-release.sh
-
-      - name: Write release notes
-        id: notes
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          BUILD: ${{ steps.version.outputs.build }}
-        run: |
-          set -euo pipefail
-          {
-            echo "DiskBop $VERSION (build $BUILD) for Apple silicon, macOS 14 or later."
-            echo
-            echo "The app and login helper run in the macOS App Sandbox."
-            echo
-            if [[ "$HAS_SIGNING_CERT" == "true" && "$HAS_NOTARY" == "true" ]]; then
-              echo "Signed with a Developer ID and notarized by Apple."
-            else
-              echo "Private test build without Apple notarization."
-              echo "For local testing, build from source using Scripts/build-app.sh."
-            fi
-            echo
-            echo "### Checksums"
-            echo
-            echo '```'
-            ( cd dist && shasum -a 256 ./*.dmg ./*.zip )
-            echo '```'
-          } > "$RUNNER_TEMP/notes.md"
-          echo "path=$RUNNER_TEMP/notes.md" >> "$GITHUB_OUTPUT"
-
-      - name: Publish
+      - name: Verify packages and update the release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          NOTES: ${{ steps.notes.outputs.path }}
+          DISKBOP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          # A tag push already has its tag; workflow_dispatch does not, and
-          # gh would then cut it from the default branch instead of the commit
-          # that was just built and verified. Immutable releases freeze the tag
-          # too, so it has to be right the first time.
-          #
-          # --target is ignored when the tag already exists, so a dispatch
-          # against a tag pointing somewhere else would publish these
-          # artifacts under a tag naming a different commit. Check first.
-          REF="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" 2>/dev/null || true)"
-          if [[ -n "$REF" ]]; then
-            SHA="$(printf '%s' "$REF" | jq -r .object.sha)"
-            if [[ "$(printf '%s' "$REF" | jq -r .object.type)" == "tag" ]]; then
-              SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$SHA" -q .object.sha)"
-            fi
-            if [[ "$SHA" != "$GITHUB_SHA" ]]; then
-              echo "::error::v$VERSION points at $SHA but this run built $GITHUB_SHA."
-              exit 1
-            fi
+          # Manual runs always stay in draft, even with signing configured.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$HAS_SIGNING_CERT" == true && "$HAS_NOTARY" == true ]]; then
+            Scripts/github-release.sh --publish
+          else
+            Scripts/github-release.sh --draft
           fi
-
-          OPTIONS=()
-          if [[ "$HAS_SIGNING_CERT" != "true" || "$HAS_NOTARY" != "true" ]]; then
-            OPTIONS+=(--draft --prerelease)
-          fi
-          gh release create "v$VERSION" "${OPTIONS[@]}" \
-            --target "$GITHUB_SHA" \
-            --title "DiskBop $VERSION" \
-            --notes-file "$NOTES" \
-            dist/DiskBop-"$VERSION".dmg \
-            dist/DiskBop-"$VERSION".zip \
-            dist/SHA256SUMS

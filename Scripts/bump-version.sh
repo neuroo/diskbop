@@ -10,7 +10,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source Scripts/version.sh
 
 TODAY="$(date +%Y.%m.%d)"
-CURRENT="$(tr -d '[:space:]' < VERSION 2>/dev/null || echo "")"
+CURRENT="$(cat VERSION)"
+diskbop_parse_version "$CURRENT"
+PREVIOUS="$BUILD_NUMBER"
 
 if [[ "$CURRENT" == "$TODAY" ]]; then
 	NEXT="$TODAY.2"
@@ -21,12 +23,13 @@ else
 fi
 
 diskbop_parse_version "$NEXT"
+if (( BUILD_NUMBER <= PREVIOUS )); then
+	echo "The next build must be newer than $CURRENT." >&2
+	exit 1
+fi
 echo "$NEXT" > VERSION
 
 echo "$CURRENT -> $NEXT (CFBundleVersion $BUILD_NUMBER)"
 echo
-echo "Next:"
-# Annotated on purpose: --follow-tags pushes annotated tags only, so a
-# lightweight one is created locally and silently never reaches GitHub, and
-# the release workflow never runs.
-echo "  git commit -am \"Release $NEXT\" && git tag -a -m \"DiskBop $NEXT\" v$NEXT && git push --follow-tags"
+echo "Commit VERSION and the changes for $NEXT, then push the branch for CI."
+echo "Run the Release workflow with version $NEXT to prepare a draft."

@@ -36,7 +36,7 @@ done
 
 BUNDLE_ID="${DISKBOP_BUNDLE_ID:-info.neuroo.DiskBop}"
 source Scripts/version.sh
-diskbop_parse_version "${DISKBOP_VERSION:-$(tr -d '[:space:]' < VERSION)}"
+diskbop_parse_version "${DISKBOP_VERSION:-$(cat VERSION)}"
 VERSION="$MARKETING_VERSION"
 COPYRIGHT="Copyright © $(date +%Y) Romain Gaucher. MIT licensed."
 DEPLOYMENT_TARGET="14.0"

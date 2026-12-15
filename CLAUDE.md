@@ -1226,25 +1226,15 @@ README a machine can check.
 
 ## Releasing
 
-Versions are dates: `2026.09.12`, with a fourth component for a second release
-the same day. `CFBundleVersion` is the zero-padded `YYYYMMDDNN`.
+Follow [Releases in the README](README.md#releases). Update VERSION and
+`docs/releases/<version>.md` together. The release environment holds signing
+and notarization credentials. Configure review rules separately in GitHub.
 
-```bash
-Scripts/bump-version.sh
-git commit -am "Release $(cat VERSION)"
-git tag "v$(cat VERSION)" && git push --follow-tags
-```
-
-The release workflow targets the release environment. Configure its review
-rules separately in GitHub. It checks VERSION against the tag and verifies
-the mounted disk image, ZIP, version, architecture, resources, helper and
-sandbox entitlements before uploading. Both programs are checked for direct
-network library links.
-
-Without Developer ID signing and Apple notarization credentials the workflow
-creates only a draft prerelease. A local preview is ad hoc signed. For a
-private draft, push the branch only and choose its exact commit as the
-release target. A tag push triggers the distribution workflow.
+Manual workflow runs always create or update an unpublished draft. Only an
+approved tag push may publish, after signing, notarization, verification of
+both packages and a check of the uploaded digests. Never change a published
+version. To prepare a private preview, push the branch and keep the release
+in draft. Do not push a tag for a private preview.
 
 ## Conventions
 

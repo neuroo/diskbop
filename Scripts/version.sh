@@ -20,15 +20,17 @@ diskbop_parse_version() {
 	local version="${1:-}"
 	[[ -n "$version" ]] || { echo "version.sh: no version given" >&2; return 2; }
 
-	local year month day release
-	IFS='.' read -r year month day release <<< "$version"
-	release="${release:-1}"
-
-	if ! [[ "$year" =~ ^[0-9]{4}$ && "$month" =~ ^[0-9]{1,2}$ \
-		&& "$day" =~ ^[0-9]{1,2}$ && "$release" =~ ^[0-9]{1,2}$ ]]; then
-		echo "version.sh: '$version' is not YYYY.MM.DD[.N]" >&2
+	# A version also becomes a tag, a filename and a workflow output.
+	# Require one spelling per build, including the optional same-day counter.
+	if ! [[ "$version" =~ ^([0-9]{4})\.([0-9]{2})\.([0-9]{2})(\.([2-9]|[1-9][0-9]))?$ ]]; then
+		echo "version.sh: expected YYYY.MM.DD with an optional counter from 2 to 99" >&2
 		return 2
 	fi
+	local year month day release
+	year="${BASH_REMATCH[1]}"
+	month="${BASH_REMATCH[2]}"
+	day="${BASH_REMATCH[3]}"
+	release="${BASH_REMATCH[5]:-1}"
 
 	# Reject a date that does not exist, so a typo fails at build time rather
 	# than shipping. BSD date silently rolls 2026-02-30 forward to 2026-03-02,
@@ -49,7 +51,7 @@ diskbop_parse_version() {
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 	set -euo pipefail
 	cd "$(dirname "${BASH_SOURCE[0]}")/.."
-	diskbop_parse_version "${1:-$(tr -d '[:space:]' < VERSION)}"
+	diskbop_parse_version "${1:-$(cat VERSION)}"
 	echo "MARKETING_VERSION=$MARKETING_VERSION"
 	echo "BUILD_NUMBER=$BUILD_NUMBER"
 fi

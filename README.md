@@ -4,7 +4,9 @@ DiskBop shows where the space went on your Mac and external drives. Start with
 a free-space reading, open a folder to see what’s big, then choose what belongs
 in the Trash.
 
-**Private preview** · Apple silicon · macOS 14 or later · Swift 6 · MIT
+**[Private preview](https://github.com/neuroo/diskbop/releases)** · Apple silicon · macOS 14 or later · Swift 6 · MIT
+
+[Release notes](docs/releases/2026.12.15.md) · [Build from source](#build-and-test) · [CI](https://github.com/neuroo/diskbop/actions/workflows/ci.yml)
 
 <img src="img/screenshots-v2/01-your-disks-light.png" width="900" alt="DiskBop showing free space on the startup disk and an external SSD, its five largest folders and disconnected drives">
 
@@ -125,8 +127,31 @@ Scripts/benchmark.sh
 
 The volume tests mount temporary disk images and exercise copy, verification
 and ejection. The memory test switches views while changing a five-million-entry
-fixture and reads the process footprint from macOS. Run performance tests on
+fixture and reads the process footprint from macOS. Set
+`DISKBOP_MEMORY_UPDATES=180` for a longer run. Run performance tests on
 a quiet machine and record the hardware, storage and cache state with results.
+
+## Releases
+
+Each [GitHub release](https://github.com/neuroo/diskbop/releases) has a DMG, a ZIP
+and `SHA256SUMS`. Both archives contain the same app. Download all three files
+into a folder and run `shasum -a 256 -c SHA256SUMS` there to check the downloads.
+
+Use `Scripts/bump-version.sh` to set the date in `VERSION`. A second build on
+the same day adds a counter, for example `2026.12.15.2`. Add the highlights to
+`docs/releases/<version>.md`, commit the changes and push the branch for CI.
+
+- **Prepare a preview** by running the [Release workflow](https://github.com/neuroo/diskbop/actions/workflows/release.yml)
+  on the tested commit with the version in `VERSION`. Manual runs create or
+  update a draft prerelease and leave it unpublished.
+- **Verify** with `Scripts/test-release.sh` for offline workflow checks and
+  `Scripts/verify-release.sh` for package and signature checks. With packages in
+  `dist` and GitHub CLI signed in, `Scripts/github-release.sh --check` previews
+  the release notes and checks the remote target without editing the draft.
+- **Publish** by pushing an annotated `v<version>` tag for the approved commit.
+  Only a tag build signed with Developer ID and notarized by Apple can publish
+  automatically. The workflow compares the SHA-256 digests on GitHub with the
+  local files before publishing. Without both, the release stays in draft.
 
 ## Source and design
 

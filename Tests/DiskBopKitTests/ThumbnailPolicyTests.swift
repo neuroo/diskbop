@@ -8,7 +8,8 @@
 //  cancelled when a cell scrolls away.
 //
 
-import AppKit
+import CoreGraphics
+import Foundation
 import Testing
 @testable import DiskBopKit
 

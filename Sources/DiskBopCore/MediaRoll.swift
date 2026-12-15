@@ -114,7 +114,16 @@ public struct MediaSources: Sendable, Equatable {
     public let sources: [Source]
 
     public static func of(_ set: MediaSet, table: MediaTable) -> Self {
-        var byName: [String: (bytes: Int64, items: Int)] = [:]
+        struct Count {
+            var bytes: Int64 = 0
+            var items = 0
+
+            mutating func add(_ size: Int64) {
+                bytes += size
+                items += 1
+            }
+        }
+        var byName: [String: Count] = [:]
         for item in set.items {
             let name: String
             if MediaSet.isScreenCapture(item) {
@@ -124,10 +133,7 @@ public struct MediaSources: Sendable, Equatable {
             } else {
                 name = "No record"
             }
-            var counted = byName[name] ?? (0, 0)
-            counted.bytes += item.allocated
-            counted.items += 1
-            byName[name] = counted
+            byName[name, default: Count()].add(item.allocated)
         }
         return Self(sources: byName
             .map { Source(name: $0.key, allocated: $0.value.bytes, items: $0.value.items) }

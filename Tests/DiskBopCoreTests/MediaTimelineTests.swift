@@ -46,6 +46,69 @@ struct MediaTimelineTests {
         return Library(inventory: inventory, set: set, table: table)
     }
 
+    @Test("The saved media table preserves every field, including unaligned rows and a sliced buffer")
+    func tableFields() throws {
+        var table = MediaTable()
+        table.gatheredAt = Date(timeIntervalSinceReferenceDate: 35)
+        var item = MediaTable.Entry()
+        item.taken = -18
+        item.lastOpened = 101
+        item.lookedAt = 102
+        item.width = 3_840
+        item.height = 2_160
+        item.duration = 91
+        item.camera = table.intern("N°1")
+        item.codec = table.intern("HEVC")
+        item.modified = 308
+        item.source = [.header, .spotlight, .screenCapture]
+        table.set(item, for: UInt64.max)
+        table.set(MediaTable.Entry(), for: 7)
+        let encoded = table.encoded()
+        var data = Data([0x42])
+        data.append(encoded)
+        #expect(try #require(MediaTable(decoding: data.dropFirst())) == table)
+        #expect(MediaTable(decoding: MediaTable().encoded()) == MediaTable())
+    }
+
+    @Test("Incomplete rows and impossible record counts discard the cached media table")
+    func invalidTable() {
+        var table = MediaTable()
+        _ = table.intern("Cam")
+        table.set(MediaTable.Entry(), for: 123)
+        let data = table.encoded()
+        for length in 0..<data.count {
+            #expect(MediaTable(decoding: data.prefix(length)) == nil)
+        }
+        var header = MediaTable().encoded().dropLast(4)
+        header.appendRaw(UInt32.max)
+        #expect(MediaTable(decoding: header) == nil)
+        #expect(MediaTable(decoding: data + Data([1])) == nil)
+    }
+
+    @Test("Each photo and video contributes to just one source, including screen captures")
+    func sourceTotals() {
+        let sample = library(
+            dates: [10, 11, 12, 13, 14, 15],
+            sizes: [16, 8, 4, 2, 1, 32],
+            cameras: [0, 0, 1, 0, 1, -1],
+            videos: [1, 4]
+        )
+        var table = sample.table
+        for node in [4, 5] {
+            let fileID = sample.inventory.fileID[node]
+            var entry = table[fileID] ?? MediaTable.Entry()
+            entry.source.insert(.screenCapture)
+            table.set(entry, for: fileID)
+        }
+        let index = sample.inventory
+        let set = MediaSet.of(index, children: ChildIndex(index), table: table)
+        let sources = MediaSources.of(set, table: table).sources
+        let names = ["No record", "Camera A", "Camera B", "Screenshots", "Screen recordings"]
+        #expect(sources.map(\.name) == names)
+        #expect(sources.map(\.items) == [1, 2, 1, 1, 1])
+        #expect(sources.map(\.allocated) == [32, 24, 4, 2, 1])
+    }
+
     @Test("The full span of valid capture dates splits into two bursts and two events")
     func distantDates() {
         let first = Int32.min + 1

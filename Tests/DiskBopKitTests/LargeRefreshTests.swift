@@ -29,13 +29,16 @@ struct LargeRefreshTests {
         model.settings.maximumEntries = 10_000_000
         model.settings.keepsHistory = false
         let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Large-\(UUID())")
+        let indexURL = try #require(AppSupport.indexFile(for: disk.identity.rawValue))
+        defer { try? FileManager.default.removeItem(at: indexURL) }
         let start = AppFootprintTests.footprint()
         let previousPeak = AppFootprintTests.footprint(peak: true)
         try #require(start > 0)
         let device = try DirectoryScanner.scan(root: fixture.root).get().inventory.deviceID
         disk.inventory = StartupTests.tree(entries: 5_000_000, root: fixture.root, deviceID: device)
         disk.childIndex = disk.inventory.map(ChildIndex.init)
-        disk.indexSavedAt = .distantFuture
+        // Longer runs should exercise the real one-minute save window.
+        disk.indexSavedAt = Date()
         ModelFixtures.showing(disk, in: model)
         defer { model.stopFileUpdates(for: disk) }
         let files = FilesView(model: model, disk: disk).frame(width: 1280, height: 820)
@@ -73,6 +76,7 @@ struct LargeRefreshTests {
         let peak = AppFootprintTests.footprint(peak: true)
         let limit = 5 * size + 256 * 1_048_576
         print("  Baseline \(start >> 20) MiB, kernel peak \(peak >> 20) MiB, sampled rise \(high >> 20) MiB")
+        print("  Index saved during run: \(disk.lastSavedRevision != nil)")
         #expect(peak > 0)
         #expect(peak <= max(previousPeak, start + limit))
         #expect(high < limit)

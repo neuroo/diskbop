@@ -69,7 +69,9 @@ On busy disks, consecutive updates are grouped for up to four seconds.
 If macOS repeatedly drops file events, the next automatic full scan waits
 according to the last scan’s size and duration, up to five minutes. A manual
 rescan skips this delay. Background writes are limited to one index per
-minute per disk, with a final save after a burst.
+minute per disk, with a final save after a burst. If a scheduled save falls
+during a refresh or memory pressure, the app and helper wait to save the
+latest revision when work resumes.
 
 To limit memory, choose **Settings → Scanning → Limits → Stop after** and
 rescan. Results can be partial. Under memory pressure the app pauses background

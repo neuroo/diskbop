@@ -253,6 +253,7 @@ public final class Agent {
             disk.token = nil
             disk.saveTask?.cancel()
             disk.saveTask = nil
+            disk.saveDeferred = false
             disk.inventory = inventory
             // Their numbering, not ours. `accounts(for:)` refuses a map from
             // another index now, but the map is worthless either way and

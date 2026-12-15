@@ -85,6 +85,51 @@ struct AppReplayTests {
         #expect(disk.lastSavedRevision == nil)
     }
 
+    @Test("A timer that expires during a refresh writes only the final index")
+    func saveWaitsForRefresh() async throws {
+        var tree = try FixtureTree(name: "app-save-busy")
+        defer { tree.remove() }
+        let before = try Scan.forWatching(root: tree.root).get().inventory
+        let (model, disk) = local(tree, index: before)
+        defer { model.stop() }
+        disk.indexSavedAt = Date().addingTimeInterval(0.5 - IndexUpkeep.indexSaveInterval)
+        await model.saveIndex(for: disk)
+        let delayed = try #require(disk.indexSaveTask)
+        disk.scanToken = ScanToken()
+        await delayed.value
+        let url = try #require(AppSupport.indexFile(for: disk.identity.rawValue))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(disk.indexSaveDeferred && disk.indexSaveTask == nil)
+        disk.scanToken = nil
+        try tree.file("arrived", bytes: 42)
+        model.pendingChanges[disk.identity] = [before.rootPath]
+        await model.applyPendingChanges(for: disk.identity)
+        try await wait(for: "an up-to-date index") { disk.lastSavedRevision == disk.inventory?.revision }
+        #expect(!disk.indexSaveDeferred && disk.indexSaveTask == nil)
+        #expect(try InventorySnapshot.read(from: url).count == 2)
+    }
+
+    @Test("A quiet batch survives a memory warning unless the disk is paused", arguments: [false, true])
+    func delayedSaveAfterPressure(pause: Bool) async throws {
+        let tree = try FixtureTree(name: "app-save-warning")
+        defer { tree.remove() }
+        let index = try Scan.forWatching(root: tree.root).get().inventory
+        let (model, disk) = local(tree, index: index)
+        defer { model.stop() }
+        disk.indexSavedAt = Date().addingTimeInterval(0.5 - IndexUpkeep.indexSaveInterval)
+        await model.saveIndex(for: disk)
+        let delayed = try #require(disk.indexSaveTask)
+        model.memoryPressureChanged(.warning)
+        await delayed.value
+        #expect(disk.indexSaveDeferred && disk.lastSavedRevision == nil)
+        if pause { model.setFileUpdatesPaused(true, for: disk) }
+        model.memoryPressureChanged(.normal)
+        if !pause { try await wait(for: "a quiet save") { disk.lastSavedRevision == index.revision } }
+        #expect(disk.indexSaveTask == nil && !disk.indexSaveDeferred)
+        let url = try #require(AppSupport.indexFile(for: disk.identity.rawValue))
+        #expect(FileManager.default.fileExists(atPath: url.path) == !pause)
+    }
+
     @Test("Clocked out and live changes arrive without a full scan")
     func resume() async throws {
         var tree = try FixtureTree(name: "app-reopen")

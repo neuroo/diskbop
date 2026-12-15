@@ -81,8 +81,11 @@ extension Agent {
                     token.cancel()
                     disk.token = nil
                 }
-            } else if disk.wantsReconciliation || !disk.pending.isEmpty {
-                scheduleRefresh(for: disk.identity)
+            } else {
+                resumeSaveIfNeeded(disk)
+                if disk.wantsReconciliation || !disk.pending.isEmpty {
+                    scheduleRefresh(for: disk.identity)
+                }
             }
         }
     }
@@ -104,6 +107,7 @@ extension Agent {
         disk.refreshTask = nil
         guard !underMemoryPressure, disk.token == nil else { return }
         defer {
+            resumeSaveIfNeeded(disk)
             if disks[identity] === disk && (disk.wantsReconciliation || !disk.pending.isEmpty) {
                 scheduleRefresh(for: identity)
             }
@@ -201,6 +205,7 @@ extension Agent {
         }
         disk.saveTask?.cancel()
         disk.saveTask = nil
+        disk.saveDeferred = false
         let revision = disk.inventory.revision
         guard let pending = await AgentWork.prepareIndex(disk.inventory, to: disk.indexFile),
               disks[disk.identity] === disk, revision == disk.inventory.revision,
@@ -215,14 +220,25 @@ extension Agent {
         writeStatus()
     }
 
+    private func resumeSaveIfNeeded(_ disk: WatchedDisk) {
+        guard disk.saveDeferred, !underMemoryPressure, disk.token == nil,
+              disks[disk.identity] === disk else { return }
+        disk.saveDeferred = false
+        scheduleSave(disk, after: 0)
+    }
+
     /// The last burst in a busy minute still reaches the app if nothing
     /// further happens. One delayed write, no repeating timer.
     private func scheduleSave(_ disk: WatchedDisk, after delay: TimeInterval) {
-        guard disk.saveTask == nil else { return }
+        guard disk.saveTask == nil, !disk.saveDeferred else { return }
         disk.saveTask = Task { [weak self, weak disk] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, let disk, !Task.isCancelled, self.disks[disk.identity] === disk else { return }
             disk.saveTask = nil
+            guard !self.underMemoryPressure, disk.token == nil else {
+                disk.saveDeferred = true
+                return
+            }
             await self.save(disk, force: true)
         }
     }

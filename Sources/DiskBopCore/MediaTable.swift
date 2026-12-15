@@ -167,6 +167,8 @@ public struct MediaTable: Sendable, Equatable {
 extension MediaTable {
 
     private static let magic: UInt64 = 0x4442_4F50_4D45_4431 // "DBOPMED1"
+    // A file ID, nine 32-bit fields and one byte of flags, without struct padding.
+    private static let rowBytes = MemoryLayout<UInt64>.size + 9 * MemoryLayout<Int32>.size + 1
 
     /// About 48 bytes an item, so a hundred thousand photos is under five
     /// megabytes. Fixed-width fields in one block, the way the index snapshot
@@ -174,7 +176,7 @@ extension MediaTable {
     /// is a second of someone's afternoon.
     public func encoded() -> Data {
         var data = Data()
-        data.reserveCapacity(entries.count * 48 + strings.count * 16 + 64)
+        data.reserveCapacity(entries.count * Self.rowBytes + strings.count * 16 + 64)
         data.appendRaw(Self.magic)
         data.appendRaw(UInt32(1))
         data.appendRaw(gatheredAt?.timeIntervalSinceReferenceDate ?? 0)
@@ -236,31 +238,31 @@ extension MediaTable {
             _ = intern(text)
         }
 
-        guard let entryCount = next(UInt32.self) else { return nil }
-        for _ in 0..<Int(entryCount) {
-            guard let fileID = next(UInt64.self) else { return nil }
-            var entry = Entry()
-            guard let taken = next(Int32.self),
-                  let opened = next(Int32.self),
-                  let looked = next(Int32.self),
-                  let width = next(Int32.self),
-                  let height = next(Int32.self),
-                  let duration = next(Int32.self),
-                  let camera = next(Int32.self),
-                  let codec = next(Int32.self),
-                  let modified = next(Int32.self),
-                  let source = next(UInt8.self) else { return nil }
-            entry.taken = taken
-            entry.lastOpened = opened
-            entry.lookedAt = looked
-            entry.width = width
-            entry.height = height
-            entry.duration = duration
-            entry.camera = camera
-            entry.codec = codec
-            entry.modified = modified
-            entry.source = Source(rawValue: source)
-            set(entry, for: fileID)
+        // Validate the entire fixed-width block before reserving any space.
+        // Borrowing its bytes once avoids a Data access for every field.
+        guard let count = next(UInt32.self),
+              Int(count) * Self.rowBytes == data.count - cursor else { return nil }
+        entries.reserveCapacity(Int(count))
+        data.withUnsafeBytes { buffer in
+            func read<T>(_ type: T.Type) -> T {
+                defer { cursor += MemoryLayout<T>.size }
+                return buffer.loadUnaligned(fromByteOffset: cursor, as: type)
+            }
+            for _ in 0..<count {
+                let fileID = read(UInt64.self)
+                var entry = Entry()
+                entry.taken = read(Int32.self)
+                entry.lastOpened = read(Int32.self)
+                entry.lookedAt = read(Int32.self)
+                entry.width = read(Int32.self)
+                entry.height = read(Int32.self)
+                entry.duration = read(Int32.self)
+                entry.camera = read(Int32.self)
+                entry.codec = read(Int32.self)
+                entry.modified = read(Int32.self)
+                entry.source = Source(rawValue: read(UInt8.self))
+                set(entry, for: fileID)
+            }
         }
     }
 }

@@ -137,6 +137,7 @@ extension AppModel {
     }
 
     private func drain(_ disk: Disk) {
+        resumeIndexSaveIfNeeded(for: disk)
         let pending = disk.inventory != nil && pendingChanges[disk.identity]?.isEmpty == false
         if disk.wantsReconciliation || pending { scheduleRefresh(for: disk.identity) }
     }

@@ -132,7 +132,7 @@ PasteBop's local README already documents a release pipeline with optional Devel
 
 ## Suggested build sequence and decision gates
 
-1. **Brand concept — completed here.** The 1254 × 1254 avatar is saved at `img/diskbop-avatar-v1.png`; its exact generation prompt is in `docs/avatar.md`. The monochrome menu-bar glyph and template imageset are in `img/menu-bar/`. A small app-icon treatment remains separate design work.
+1. **Brand concept.** The [artwork guide](avatar.md) includes the full illustration, the macOS app icon, the editable menu bar glyph and instructions for rebuilding the assets.
 2. **Sandbox feasibility prototype.** A minimal signed SwiftUI/AppKit app selects a folder, scans its children, persists access, previews an item, and trashes a synthetic test file. Validate relaunch, denial, external-volume access, Trash behavior and recovery. This is the first engineering gate.
 3. **Read-only analyzer.** Build the scanner, list, search and compact map; test hard links, symlinks, sparse files, APFS clones, cloud placeholders, large trees and partial access. Publish a repeatable benchmark before making performance claims.
 4. **Reviewed cleanup.** Add the basket, native Trash calls, operation records, identity checks, partial failure reporting and accurate post-action text. Use synthetic fixtures, not personal files, for destructive-operation tests.

@@ -26,6 +26,7 @@ extension AppModel {
             let identity = disk.identity
             if !underMemoryPressure {
                 disk.waitingForMemory = false
+                resumeIndexSaveIfNeeded(for: disk)
                 if disk.wantsReconciliation || pendingChanges[identity]?.isEmpty == false {
                     scheduleRefresh(for: identity)
                 }

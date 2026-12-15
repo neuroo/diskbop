@@ -141,18 +141,31 @@ extension AppModel {
         }
     }
 
+    /// Once the timer expires, let an active scan hand us its latest revision.
+    /// Preparing the old one during the scan can waste an entire index write.
+    func resumeIndexSaveIfNeeded(for disk: Disk) {
+        guard disk.indexSaveDeferred, disk.scanToken == nil, !underMemoryPressure else { return }
+        disk.indexSaveDeferred = false
+        scheduleIndexSave(for: disk, after: 0)
+    }
+
     /// Save a final quiet batch once. Do not retain a snapshot while waiting.
     private func scheduleIndexSave(for disk: Disk, after delay: TimeInterval) {
-        guard disk.indexSaveTask == nil, disk.isWatching, !disk.arePausedFileUpdates else { return }
+        guard disk.indexSaveTask == nil, !disk.indexSaveDeferred,
+              disk.isWatching, !disk.arePausedFileUpdates else { return }
         let scope = disk.scopeID
         disk.indexSaveTask = Task { [weak self, weak disk] in
             let wait = min(IndexUpkeep.indexSaveInterval, delay)
             do { try await Task.sleep(for: .seconds(wait)) } catch { return }
             guard !Task.isCancelled, let self, let disk else { return }
             disk.indexSaveTask = nil
-            guard disk.scopeID == scope, !underMemoryPressure, !disk.isEjecting,
+            guard disk.scopeID == scope, !disk.isEjecting,
                   disks.contains(where: { $0 === disk }), disk.isWatching, !disk.arePausedFileUpdates,
                   disk.lastSavedRevision != disk.inventory?.revision else { return }
+            guard disk.scanToken == nil, !underMemoryPressure else {
+                disk.indexSaveDeferred = true
+                return
+            }
             await saveIndex(for: disk, force: true)
         }
     }

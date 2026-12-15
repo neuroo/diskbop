@@ -163,8 +163,7 @@ struct AgentLoopTests {
         try write([saved], to: scene)
         let agent = Agent(paths: scene.paths)
         defer { agent.stop() }
-        #expect(await agent.start() == .running)
-        let disk = try #require(agent.disks[identity])
+        let disk = try controlledDisk(identity, in: scene, agent: agent)
         #expect(disk.scanOptions.maximumEntries == 10_000_000)
         agent.memoryPressureChanged(.critical)
         try scene.fixture.file("two.bin", bytes: 4096)
@@ -394,17 +393,63 @@ struct AgentLoopTests {
 }
 
 extension AgentLoopTests {
+    /// Drive memory and folder events explicitly. Subscribing to the host's
+    /// pressure notifications or replaying FSEvents here races the sequence
+    /// under test. Startup, replay and live delivery have their own tests.
+    private func controlledDisk(
+        _ identity: VolumeIdentity, in scene: Scene, agent: Agent
+    ) throws -> WatchedDisk {
+        let file = scene.indexFile(identity)
+        let records = DiskRecord.read(from: scene.paths.disksFile)
+        let saved = try #require(records.first { $0.identity == identity })
+        let index = try InventorySnapshot.read(from: file)
+        let disk = try #require(WatchedDisk(record: saved, indexFile: file, inventory: index))
+        disk.indexWrittenAt = agent.modificationDate(of: file)
+        agent.disks[identity] = disk
+        return disk
+    }
+
+    @Test("The helper defers its last save during memory pressure and resumes once")
+    func deferredWrite() async throws {
+        var scene = try scene("delayed-save")
+        defer { scene.fixture.remove() }
+        try scene.fixture.file("work/before", bytes: 64)
+        let identity = VolumeIdentity(uuid: "fixture-delayed-save")
+        let prior = try writeIndex(for: identity, in: scene)
+        try write([record(scene, identity: identity)], to: scene)
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        let disk = try controlledDisk(identity, in: scene, agent: agent)
+        disk.indexSavedAt = Date().addingTimeInterval(1 - IndexUpkeep.indexSaveInterval)
+        let writes = agent.indexWriteCount
+        try scene.fixture.file("work/after", bytes: 128)
+        disk.pending = [prior.rootPath + "/work"]
+        await agent.applyPendingChanges(for: identity)
+        let queued = try #require(disk.saveTask)
+        agent.memoryPressureChanged(.warning)
+        await queued.value
+        #expect(disk.saveDeferred && agent.indexWriteCount == writes)
+        agent.memoryPressureChanged(.normal)
+        agent.memoryPressureChanged(.normal)
+        try await until("one save after the warning") { agent.indexWriteCount > writes }
+        #expect(agent.indexWriteCount == writes + 1 && disk.saveTask == nil && !disk.saveDeferred)
+        let current = try InventorySnapshot.read(from: scene.indexFile(identity))
+        #expect(ChildIndex(current).node(for: prior.rootPath + "/work/after", in: current) != nil)
+    }
+
     private func checkReplacement(in disk: WatchedDisk, agent: Agent) async throws {
         let original = disk.inventory.generation
         try await until("one replacement scan") { agent.indexWriteCount == 1 }
         let updated = disk.inventory
         #expect(updated.generation != original)
         #expect(ChildIndex(updated).node(for: updated.rootPath + "/new/arrived", in: updated) != nil)
-        // FSEvents can still deliver the fixture creation while the scan is
-        // committing. A folder update must not trigger another whole scan.
+        // A late folder event for the same file must not start a second scan.
+        let folder = FileChanges(directories: [updated.rootPath + "/new"], needsFullReconciliation: false)
+        agent.absorb(folder, for: disk.identity)
         try await until("the last folder events to drain") {
             disk.pending.isEmpty && disk.token == nil && disk.refreshTask == nil
         }
+        #expect(agent.refreshCount == 1)
         #expect(!disk.wantsReconciliation && agent.indexWriteCount == 1)
         #expect(disk.inventory.generation == updated.generation)
     }
@@ -418,8 +463,7 @@ extension AgentLoopTests {
         try write([record(scene, identity: identity)], to: scene)
         let agent = Agent(paths: scene.paths)
         defer { agent.stop() }
-        #expect(await agent.start() == .running)
-        let disk = try #require(agent.disks[identity])
+        let disk = try controlledDisk(identity, in: scene, agent: agent)
         agent.memoryPressureChanged(.warning)
         let burst = FileChanges(
             directories: (0...IndexUpkeep.pendingLimit).map { scene.root.path + "/d\($0)" },
@@ -443,8 +487,7 @@ extension AgentLoopTests {
         try write([record(scene, identity: identity)], to: scene)
         let agent = Agent(paths: scene.paths)
         defer { agent.stop() }
-        #expect(await agent.start() == .running)
-        let disk = try #require(agent.disks[identity])
+        let disk = try controlledDisk(identity, in: scene, agent: agent)
         let now = ContinuousClock.now
         disk.refreshPacing.finishedScan(entries: 5_000_000, started: now, now: now)
         let change = FileChanges(directories: [], needsFullReconciliation: true)

@@ -50,6 +50,7 @@ final class WatchedDisk {
 
     var replay: Task<Void, Never>?
     var saveTask: Task<Void, Never>?
+    var saveDeferred = false
     var refreshTask: Task<Void, Never>?
 
     /// When the index file on disk was last written, by anybody. What tells
@@ -93,6 +94,7 @@ final class WatchedDisk {
         replay = nil
         saveTask?.cancel()
         saveTask = nil
+        saveDeferred = false
         token?.cancel()
         token = nil
         refreshTask?.cancel()

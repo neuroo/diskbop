@@ -106,6 +106,7 @@ final class Disk: Identifiable {
     @ObservationIgnored var wantsReconciliation = false
     @ObservationIgnored var refreshPacing = IndexUpkeep.Pacing()
     @ObservationIgnored var indexSaveTask: Task<Void, Never>?
+    @ObservationIgnored var indexSaveDeferred = false
     @ObservationIgnored var replay: Task<Void, Never>?
     @ObservationIgnored var recoveryTask: Task<Void, Never>?
     @ObservationIgnored var watchID = UUID()
@@ -237,6 +238,7 @@ final class Disk: Identifiable {
     func cancelIndexSave() {
         indexSaveTask?.cancel()
         indexSaveTask = nil
+        indexSaveDeferred = false
     }
 
     // MARK: - The speedometer

@@ -24,7 +24,7 @@ struct HeavyFiles: View {
 
     let model: AppModel
     let disk: Disk
-    let inventory: Inventory
+    let revision: UInt64
     let rows: [HeavyRow]
     let location: String
     let isCurrent: () -> Bool
@@ -76,34 +76,39 @@ struct HeavyFiles: View {
         .padding(.vertical, 10)
     }
 
+    private var inventory: Inventory? {
+        guard isCurrent(), !disk.isEjecting else { return nil }
+        return disk.inventory(at: revision)
+    }
+
     private var list: some View {
-        let chosen = Set(rows.lazy.filter { model.review.contains(node: $0.node, in: inventory) }.map(\.node))
+        let chosen = Set(rows.lazy.filter { model.review.items[$0.reviewPath] != nil }.map(\.node))
         let canReveal = disk.volume.isMounted && disk.accessURL != nil && !disk.isMap
         return SpaceList(
             content: .files(rows, chosen: chosen),
             location: location,
+            revision: revision,
             perform: { node in
-                guard isCurrent(), disk.inventory?.revision == inventory.revision else { return }
+                guard let inventory else { return }
                 model.review.toggle(node: node, in: inventory)
             },
             reveal: canReveal ? { node in
-                guard isCurrent(), disk.inventory?.revision == inventory.revision,
-                      disk.volume.isMounted, disk.accessURL != nil,
-                      Int(node) < inventory.count else { return }
+                guard let inventory, disk.volume.isMounted, disk.includes(inventory),
+                      !disk.isMap, node > 0, Int(node) < inventory.count else { return }
                 TrashService.reveal(inventory.path(of: Int(node)))
             } : nil,
-            actions: { isCurrent() ? ItemActions(model, disk, inventory, $0) : nil }
+            actions: { node in inventory.map { ItemActions(model, disk, $0, node) } }
         )
     }
 
     private var allChosen: Bool {
-        !rows.isEmpty && rows.allSatisfy { model.review.contains(node: $0.node, in: inventory) }
+        !rows.isEmpty && rows.allSatisfy { model.review.items[$0.reviewPath] != nil }
     }
 
     /// Ticking is not choosing: the review sheet is still the only thing that
     /// moves anything, and it re-checks every item's identity before it does.
     private func toggleAll() {
-        guard isCurrent(), disk.inventory?.revision == inventory.revision else { return }
+        guard let inventory else { return }
         let choosing = !allChosen
         for row in rows where model.review.contains(node: row.node, in: inventory) != choosing {
             model.review.toggle(node: row.node, in: inventory)

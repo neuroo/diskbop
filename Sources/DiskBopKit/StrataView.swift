@@ -28,7 +28,7 @@ struct StrataView: View {
     private struct YearInput: Equatable {
         let revision: UInt64
         let scope: Int32
-        let hidden: Bool
+        let location: FolderLocation
     }
     private struct RowInput: Equatable {
         let input: YearInput
@@ -43,7 +43,7 @@ struct StrataView: View {
         YearInput(
             revision: revision,
             scope: model.query.scope,
-            hidden: model.settings.showsHiddenFiles
+            location: FolderLocation(model, disk: disk)
         )
     }
 
@@ -52,13 +52,20 @@ struct StrataView: View {
         return RowInput(input: input, band: chosen.id, floor: model.settings.minimumVisibleBytes)
     }
 
+    private var visibleRows: RowInput? {
+        guard let loadedRows, loadedRows.input.location == input.location,
+              loadedRows.band == chosen?.id, loadedRows.floor == model.settings.minimumVisibleBytes
+        else { return nil }
+        return loadedRows
+    }
+
     private static let yearsWidth: CGFloat = 264
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().overlay(Palette.cardEdge)
-            if displayed != input {
+            if displayed?.location != input.location {
                 loading
             } else if strata.bands.isEmpty {
                 empty
@@ -66,8 +73,8 @@ struct StrataView: View {
                 HStack(spacing: 0) {
                     years
                     Divider().overlay(Palette.cardEdge)
-                    if loadedRows == rowInput, let inventory = disk.inventory(at: revision) {
-                        files(in: inventory)
+                    if let visibleRows {
+                        files(for: visibleRows)
                     } else {
                         loading
                     }
@@ -81,7 +88,7 @@ struct StrataView: View {
             guard let inventory = disk.inventory(at: revision) else { return }
             let result = await Self.bands(request, in: inventory, children: disk.childIndex)
             guard !Task.isCancelled, request == input, disk.inventory?.revision == revision else { return }
-            if displayed?.scope != request.scope { focused = nil }
+            if displayed?.location != request.location { focused = nil }
             strata = result
             displayed = request
         }
@@ -102,7 +109,7 @@ struct StrataView: View {
     nonisolated private static func bands(
         _ input: YearInput, in inventory: Inventory, children: ChildIndex?
     ) async -> Strata {
-        Strata.of(inventory, under: input.scope, children: children, includeHidden: input.hidden)
+        Strata.of(inventory, under: input.scope, children: children, includeHidden: input.location.hidden)
     }
 
     private var loading: some View {
@@ -131,7 +138,9 @@ struct StrataView: View {
     /// its contents were modified, and saying so twice was the screen
     /// explaining its own title.
     private var subtitle: String {
-        if displayed != input { return "Grouping files by the date they were last modified…" }
+        if displayed?.location != input.location {
+            return "Grouping files by the date they were last modified…"
+        }
         let total = strata.isPartial
             ? "At least \(ByteText.short(strata.total))"
             : ByteText.short(strata.total)
@@ -178,16 +187,14 @@ struct StrataView: View {
     /// find out "what", which is where its usefulness leaked away. These are
     /// the same rows the Space screen lists, and they tick into the same
     /// review list.
-    private func files(in inventory: Inventory) -> some View {
+    private func files(for shown: RowInput) -> some View {
         HeavyFiles(
             model: model,
             disk: disk,
-            inventory: inventory,
+            revision: shown.input.revision,
             rows: rows,
-            location: "\(inventory.revision)-\(model.query.scope)-\(chosen?.id ?? -1)",
-            isCurrent: { [shown = loadedRows] in
-                current && shown != nil && shown == rowInput
-            },
+            location: "\(shown.band)-\(shown.input.location.path)",
+            isCurrent: { current && shown == rowInput },
             title: chosen.map { "Files last changed in \($0.label.lowercased())" }
                 ?? "Files by year",
             summary: summary,

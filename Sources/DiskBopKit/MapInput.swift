@@ -47,7 +47,7 @@ final class MapSurface: NSView {
 }
 
 extension Treemap.Tile {
-    @MainActor func label(in inventory: Inventory) -> String {
+    func label(in inventory: Inventory) -> String {
         grouped > 0 ? "\(Count.items(grouped)) grouped" : inventory.name(of: Int(node))
     }
 }
@@ -59,6 +59,11 @@ struct MapTarget {
     private let scope: UUID
     private let revision: UInt64
     let tile: Treemap.Tile
+    let name: String
+    let path: String
+    let icon: String
+    let fileID: UInt64
+    let deviceID: Int32
 
     init(model: AppModel, disk: Disk, inventory: Inventory, tile: Treemap.Tile) {
         self.model = model
@@ -66,6 +71,12 @@ struct MapTarget {
         scope = disk.scopeID
         revision = inventory.revision
         self.tile = tile
+        let index = Int(tile.node)
+        name = tile.label(in: inventory)
+        path = inventory.path(of: index)
+        icon = tile.grouped > 0 ? "square.grid.2x2" : inventory.isDirectory(index) ? "folder" : "doc"
+        fileID = inventory.fileID[index]
+        deviceID = inventory.deviceID
     }
 
     private var inventory: Inventory? {
@@ -82,12 +93,8 @@ struct MapTarget {
         return ItemActions(model, disk, inventory, tile.node)
     }
 
-    var name: String { inventory.map { tile.label(in: $0) } ?? "" }
-    var path: String { inventory?.path(of: Int(tile.node)) ?? "" }
-
-    var icon: String {
-        if tile.grouped > 0 { return "square.grid.2x2" }
-        return inventory?.isDirectory(Int(tile.node)) == true ? "folder" : "doc"
+    var isRefreshing: Bool {
+        disk.scopeID == scope && disk.inventory?.revision != revision
     }
 
     var openTitle: String {
@@ -118,8 +125,28 @@ struct MapSelection: View {
     let target: MapTarget
     let close: () -> Void
 
+    /// Keep the button labels and widths during a redraw. Each press still
+    /// resolves the target against the current index before doing anything.
+    private struct Controls: Equatable {
+        let open: String?
+        let review: String?
+        let trash: String?
+
+        @MainActor
+        init(_ target: MapTarget) {
+            let actions = target.actions
+            let canOpen = target.tile.grouped > 0 || actions?.canOpen == true || actions?.canReveal == true
+            open = canOpen ? target.openTitle : nil
+            let canMove = actions?.canMove == true
+            review = canMove ? actions?.reviewTitle : nil
+            trash = canMove ? actions?.trashTitle : nil
+        }
+    }
+
+    @State private var previous: Controls?
+
     var body: some View {
-        let actions = target.actions
+        let controls = (target.isRefreshing ? previous : nil) ?? Controls(target)
         let path = target.path
         HStack(spacing: 10) {
             Image(systemName: target.icon)
@@ -135,13 +162,13 @@ struct MapSelection: View {
             }
             .help(path)
             Spacer(minLength: 0)
-            if actions == nil || actions?.canOpen == true || actions?.canReveal == true {
-                Button(target.openTitle, action: target.open).buttonStyle(.bopQuiet).fixedSize()
+            if let open = controls.open {
+                Button(open, action: target.open).buttonStyle(.bopQuiet).fixedSize()
             }
-            if let actions, actions.canMove {
-                Button(actions.reviewTitle, action: actions.toggleReview).buttonStyle(.bopSoft).fixedSize()
-                Button(action: actions.move) {
-                    Label(actions.trashTitle, systemImage: "trash")
+            if let review = controls.review, let trash = controls.trash {
+                Button(review) { target.actions?.toggleReview() }.buttonStyle(.bopSoft).fixedSize()
+                Button { target.actions?.move() } label: {
+                    Label(trash, systemImage: "trash")
                 }
                 .buttonStyle(.bopQuiet).fixedSize()
                 .keyboardShortcut(.delete, modifiers: .command)
@@ -154,5 +181,6 @@ struct MapSelection: View {
             .help("Clear selection").accessibilityLabel("Clear selection")
         }
         .font(.system(size: 12))
+        .onChange(of: controls, initial: true) { previous = controls }
     }
 }

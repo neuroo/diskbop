@@ -65,6 +65,46 @@ struct ItemActionTests {
         )
     }
 
+    @Test("The map stays mounted on refresh and waits for fresh tiles before accepting actions")
+    func mapRefresh() async throws {
+        var fixture = try FixtureTree(name: "map-refresh")
+        defer { fixture.remove() }
+        try fixture.file("first.bin", bytes: 30_000)
+        try fixture.file("second.bin", bytes: 17_000)
+        let live = try live(fixture.root)
+        let host = NSHostingView(rootView: FilesView(model: live.model, disk: live.disk))
+        host.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        let window = window(for: host)
+        window.contentView = host
+        defer { window.contentView = nil }
+        let point = CGPoint(x: 20, y: 20)
+        func ready() async throws -> MapSurface {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            repeat {
+                window.layoutIfNeeded()
+                host.layoutSubtreeIfNeeded()
+                if let view = surface(host), view.context?(point) != nil { return view }
+                try await Task.sleep(for: .milliseconds(5))
+            } while ContinuousClock.now < deadline
+            throw MapFailure.noInteractiveTiles
+        }
+        let original = try await ready()
+        let oldContext = try #require(original.context)
+        live.disk.inventory?.revision &+= 1
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        let pending = surface(host)
+        #expect(pending === original)
+        #expect(pending?.context?(point) == nil)
+        let current = try await ready()
+        #expect(current === original)
+        #expect(oldContext(point) == nil)
+        #expect(current.context?(point) != nil)
+        #expect(live.model.pendingTrash.isEmpty)
+    }
+
+    private enum MapFailure: Error { case noInteractiveTiles }
+
     @Test("The real Canvas selects on click and targets the contextual click, without any hover")
     func mapCoordinates() async throws {
         var fixture = try FixtureTree(name: "map-coordinates")

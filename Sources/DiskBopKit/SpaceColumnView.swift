@@ -26,7 +26,8 @@ struct SpaceColumnView: View {
             header
             SpaceList(
                 content: .folders(column, focused: focused),
-                location: "\(revision)-\(column.id)",
+                location: column.path,
+                revision: revision,
                 perform: onOpen,
                 actions: actions
             )

@@ -6,8 +6,8 @@
 import SwiftUI
 import DiskBopCore
 
-/// Show ordinary folders within the click's layout pass. The loading state
-/// for an expensive request has no buttons from the previous location.
+/// Only a change of location or visibility needs to hide the previous rows.
+/// Keep drawing the same tables while Watch prepares their replacements.
 struct SpaceView: View {
     let model: AppModel
     let disk: Disk
@@ -15,7 +15,7 @@ struct SpaceView: View {
     var onDisplay: ((String) -> Void)?
 
     @State private var cache = SpaceBoardCache()
-    @State private var loaded: SpaceBoard?
+    @State private var displayed: SpacePresentation?
 
     var body: some View {
         let request = SpaceRequest(
@@ -25,23 +25,30 @@ struct SpaceView: View {
             minimumVisibleBytes: model.settings.minimumVisibleBytes,
             includeHidden: model.settings.showsHiddenFiles
         )
-        let board = cache.board(for: request) ?? (loaded?.key == request.key ? loaded : nil)
+        let location = FolderLocation(model, disk: disk, minimum: request.query.minimumVisibleBytes)
+        let current = cache.board(for: request)
+        let pending = current == nil ? request : nil
+        let page = current.map { SpacePresentation($0, request: request, location: location) }
+            ?? (displayed?.location == location ? displayed : nil)
         Group {
-            if let board {
-                SpaceContent(model: model, disk: disk, revision: inventory.revision, board: board)
+            if let page {
+                SpaceContent(model: model, disk: disk, page: page)
             } else {
                 ProgressView("Preparing folders…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .task(id: request.key) {
-                        let result = await request.read()
-                        guard !Task.isCancelled, result.key == request.key,
-                              disk.inventory?.revision == inventory.revision else { return }
-                        cache.remember(result, for: request)
-                        loaded = result
-                    }
             }
         }
-        .onChange(of: board?.key, initial: true) { _, value in
-            if let value { onDisplay?(value) }
+        .task(id: pending?.key) { [disk, cache, display = $displayed] in
+            guard let pending else { return }
+            let result = await pending.read()
+            guard !Task.isCancelled, result.key == pending.key, disk.scopeID == location.access,
+                  disk.inventory?.revision == pending.inventory.revision else { return }
+            cache.remember(result, for: pending)
+            display.wrappedValue = SpacePresentation(result, request: pending, location: location)
+        }
+        .onChange(of: current?.key, initial: true) { [onDisplay, display = $displayed] _, key in
+            guard let key, let page else { return }
+            if display.wrappedValue?.board.key != key { display.wrappedValue = page }
+            onDisplay?(key)
         }
     }
 }
@@ -49,8 +56,8 @@ struct SpaceView: View {
 private struct SpaceContent: View {
     let model: AppModel
     let disk: Disk
-    let revision: UInt64
-    let board: SpaceBoard
+    let page: SpacePresentation
+    private var board: SpaceBoard { page.board }
 
     /// Where the keyboard is in the last column.
     @State private var focused: Int32?
@@ -64,7 +71,7 @@ private struct SpaceContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.query.scope != 0 {
+            if board.columns.count > 1 {
                 heading
                 Divider().overlay(Palette.cardEdge)
             }
@@ -90,7 +97,13 @@ private struct SpaceContent: View {
                 }
             }
         }
-        .onChange(of: board.key) { _, _ in focused = nil }
+        .onChange(of: page.location) { focused = nil }
+        .onChange(of: page.generation) { focused = nil }
+        .onChange(of: board.key) {
+            if let focused, board.columns.last?.rows.contains(where: { $0.node == focused }) != true {
+                self.focused = nil
+            }
+        }
     }
 
     private func columnWidth(for room: CGFloat) -> CGFloat {
@@ -102,10 +115,10 @@ private struct SpaceContent: View {
     }
 
     private var inventory: Inventory? {
-        guard model.selectedDisk === disk, model.tab == .space,
-              let inventory = disk.inventory(at: revision) else { return nil }
+        guard model.selectedDisk === disk, model.tab == .space, disk.scopeID == page.location.access,
+              !disk.isEjecting, let inventory = disk.inventory(at: page.revision) else { return nil }
         let key = SpaceRequest.key(
-            revision: revision,
+            revision: page.revision,
             scope: model.query.scope,
             minimumVisibleBytes: model.settings.minimumVisibleBytes,
             includeHidden: model.settings.showsHiddenFiles
@@ -113,30 +126,18 @@ private struct SpaceContent: View {
         return board.key == key ? inventory : nil
     }
 
-    private func folderName(in inventory: Inventory) -> String {
-        let scope = Int(board.columns.last?.id ?? 0)
-        guard scope > 0, scope < inventory.count else { return inventory.root.lastPathComponent }
-        return inventory.name(of: scope)
-    }
-
-    /// One line, where every other screen puts its title: what the folder in
-    /// view comes to, and what share of the disk that is. The breadcrumbs
-    /// above already say where it is, so repeating the name here would be
-    /// furniture.
-    @ViewBuilder private var heavyFiles: some View {
-        if let inventory {
-            HeavyFiles(
-                model: model,
-                disk: disk,
-                inventory: inventory,
-                rows: board.heavy,
-                location: board.key,
-                isCurrent: { self.inventory != nil },
-                title: "Largest files in \(folderName(in: inventory))",
-                summary: summary,
-                emptyNote: "No files here match your visibility settings."
-            )
-        }
+    private var heavyFiles: some View {
+        HeavyFiles(
+            model: model,
+            disk: disk,
+            revision: page.revision,
+            rows: board.heavy,
+            location: page.location.path,
+            isCurrent: { self.inventory != nil },
+            title: "Largest files in \(board.columns.last?.name ?? "")",
+            summary: summary,
+            emptyNote: "No files here match your visibility settings."
+        )
     }
 
     private var summary: String {
@@ -158,7 +159,7 @@ private struct SpaceContent: View {
 
     private var heading: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(headline)
+            Text(page.headline)
                 .font(.display(14, .semibold))
                 .foregroundStyle(Palette.ink)
             Spacer(minLength: 8)
@@ -166,20 +167,6 @@ private struct SpaceContent: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
         .background(Palette.chrome)
-    }
-
-    private var headline: String {
-        let scope = Int(board.columns.last?.id ?? 0)
-        guard let inventory, scope >= 0, scope < inventory.count else { return "" }
-        let here = ByteText.short(inventory.allocatedSize[scope])
-        guard scope > 0 else { return "\(here) indexed" }
-        let whole = inventory.allocatedSize[0]
-        if whole == 0 || inventory.stoppedEarly || inventory.flags(of: 0).contains(.incompleteSubtree) {
-            return "\(folderName(in: inventory))  ·  \(here) indexed"
-        }
-        let share = Double(inventory.allocatedSize[scope]) / Double(whole)
-        let percent = share.formatted(.percent.precision(.fractionLength(0)))
-        return "\(folderName(in: inventory))  ·  \(here)  ·  \(percent) of indexed space"
     }
 
     private func trail(width: CGFloat = Self.columnWidth) -> some View {
@@ -192,7 +179,7 @@ private struct SpaceContent: View {
                         let isLast = column.id == board.columns.last?.id
                         SpaceColumnView(
                             column: column,
-                            revision: revision,
+                            revision: page.revision,
                             isLast: isLast,
                             width: width,
                             focused: isLast ? focused : nil,
@@ -224,7 +211,7 @@ private struct SpaceContent: View {
                 .frame(width: 22)
                 .allowsHitTesting(false)
             }
-            .onChange(of: board.columns.last?.id, initial: true) { _, _ in
+            .onChange(of: page.location.path, initial: true) { _, _ in
                 guard board.columns.count > 2 else { return }
                 scroller.scrollTo(board.columns.count - 1, anchor: .trailing)
             }

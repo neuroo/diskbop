@@ -32,6 +32,7 @@ struct SpaceRow: Identifiable, Equatable {
 /// One folder, as a column.
 struct SpaceColumn: Identifiable, Equatable {
     let folder: Int32
+    let path: String
     let name: String
     let total: String
     let rows: [SpaceRow]
@@ -43,7 +44,9 @@ struct SpaceColumn: Identifiable, Equatable {
     var id: Int32 { folder }
 
     /// Keep a second reusable table in the layout when going back to the root.
-    static let placeholder = Self(folder: -1, name: "", total: "", rows: [], opened: nil, footnote: nil)
+    static let placeholder = Self(
+        folder: -1, path: "", name: "", total: "", rows: [], opened: nil, footnote: nil
+    )
 }
 
 enum SpaceColumns {
@@ -81,6 +84,7 @@ enum SpaceColumns {
             let largest = folders.first.map { inventory.allocatedSize[Int($0)] } ?? 0
             return SpaceColumn(
                 folder: folder,
+                path: inventory.path(of: Int(folder)),
                 name: position == 0 ? inventory.root.lastPathComponent : inventory.name(of: Int(folder)),
                 total: ByteText.short(inventory.allocatedSize[Int(folder)]),
                 rows: folders.map { row($0, in: inventory, largest: largest) },
@@ -171,6 +175,7 @@ enum SpaceColumns {
 /// One of the biggest files below where somebody is standing.
 struct HeavyRow: Identifiable, Equatable {
     let node: Int32
+    let reviewPath: String
     let name: String
     let size: String
     let date: String
@@ -228,6 +233,7 @@ extension SpaceColumns {
             let flags = inventory.flags(of: index)
             return HeavyRow(
                 node: item.node,
+                reviewPath: inventory.path(of: inventory.reviewableNode(for: index)),
                 name: inventory.name(of: index),
                 size: ByteText.short(item.allocated),
                 date: inventory.modifiedDate(of: index)

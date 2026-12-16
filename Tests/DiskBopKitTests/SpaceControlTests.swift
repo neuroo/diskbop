@@ -12,6 +12,8 @@ import Testing
 @MainActor
 @Suite("Native Space controls", .serialized)
 struct SpaceControlTests {
+    init() { ModelFixtures.useScratchHome() }
+
     private func buttons(_ view: NSView) -> [NSButton] {
         guard !view.isHidden else { return [] }
         if let button = view as? NSButton { return [button] }

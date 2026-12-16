@@ -4,6 +4,7 @@
 //
 
 import DiskBopCore
+import Foundation
 
 /// Immutable inputs for one Space view. The complete input is captured before
 /// handing work to another executor, including the column path for this scope.
@@ -58,6 +59,36 @@ struct SpaceRequest: Sendable {
 
     func read() async -> SpaceBoard {
         await SpaceBoard.read(trail, in: inventory, children: children, query: query, key: key)
+    }
+}
+
+/// Keep enough to paint the last frame without holding the index it came from.
+struct SpacePresentation {
+    let location: FolderLocation
+    let revision: UInt64
+    let generation: UInt64
+    let board: SpaceBoard
+    let headline: String
+
+    init(_ board: SpaceBoard, request: SpaceRequest, location: FolderLocation) {
+        self.location = location
+        self.board = board
+        let inventory = request.inventory
+        revision = inventory.revision
+        generation = inventory.generation
+        guard let column = board.columns.last, column.id > 0 else {
+            headline = ""
+            return
+        }
+        let whole = inventory.allocatedSize[0]
+        let label = "\(column.name)  ·  \(column.total)"
+        if whole == 0 || inventory.stoppedEarly || inventory.flags(of: 0).contains(.incompleteSubtree) {
+            headline = "\(label) indexed"
+        } else {
+            let share = Double(inventory.allocatedSize[Int(column.id)]) / Double(whole)
+            let percent = share.formatted(.percent.precision(.fractionLength(0)))
+            headline = "\(label)  ·  \(percent) of indexed space"
+        }
     }
 }
 

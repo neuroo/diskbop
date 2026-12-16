@@ -16,21 +16,26 @@ struct MapView: View {
     private struct Input: Equatable {
         let revision: UInt64
         let scope: Int32
-        let hidden: Bool
+        let location: FolderLocation
         let size: CGSize
     }
 
-    @State private var tiles: [Treemap.Tile] = []
-    @State private var displayed: Input?
-    @State private var hovered: Treemap.Tile?
-    @State var selection: Int32?
+    // Only the tiles large enough for text need names. Keep them with their
+    // geometry so a new index can never label an old tile.
+    private struct Chart: Sendable {
+        let input: Input
+        let tiles: [Treemap.Tile]
+        let labels: [Int32: String]
+    }
+
+    var selection: Int32?
+    @State private var chart: Chart?
+    @State private var hovered: MapTarget?
+    @State private var selected: MapTarget?
     @FocusState private var hasFocus: Bool
 
-    private var selected: Treemap.Tile? {
-        guard let selection, displayed?.revision == revision,
-              displayed?.scope == model.query.scope, displayed?.hidden == model.settings.showsHiddenFiles
-        else { return nil }
-        return tiles.first { $0.id == selection }
+    private var location: FolderLocation {
+        FolderLocation(model, disk: disk)
     }
 
     private func target(_ tile: Treemap.Tile) -> MapTarget? {
@@ -47,12 +52,12 @@ struct MapView: View {
                 let input = Input(
                     revision: revision,
                     scope: model.query.scope,
-                    hidden: model.settings.showsHiddenFiles,
+                    location: location,
                     size: geometry.size
                 )
                 ZStack {
-                    if displayed == input {
-                        if tiles.isEmpty {
+                    if let chart, chart.input.location == input.location {
+                        if chart.tiles.isEmpty {
                             EmptyState(title: "No visible items with a size", symbol: "square.grid.2x2")
                         } else {
                             drawing(input)
@@ -62,16 +67,17 @@ struct MapView: View {
                     }
                 }
                 .task(id: input) {
-                    if let displayed, displayed.revision != input.revision || displayed.scope != input.scope
-                        || displayed.hidden != input.hidden {
-                        selection = nil
-                    }
-                    hovered = nil
                     guard let inventory = disk.inventory(at: revision) else { return }
                     let result = await Self.render(input, in: inventory, children: disk.childIndex)
-                    guard !Task.isCancelled, disk.inventory?.revision == input.revision else { return }
-                    tiles = result
-                    displayed = input
+                    guard !Task.isCancelled, let result, disk.inventory?.revision == input.revision,
+                          input.location == location else { return }
+                    if chart == nil, let selection {
+                        selected = result.tiles.first { $0.id == selection }.flatMap(target)
+                    } else {
+                        selected = refreshed(selected, in: result, inventory: inventory)
+                    }
+                    hovered = refreshed(hovered, in: result, inventory: inventory)
+                    chart = result
                 }
             }
             .padding(.horizontal, 16)
@@ -88,35 +94,38 @@ struct MapView: View {
                     pick: { point, double in
                         guard current(input) else { return }
                         let tile = tile(at: point)
-                        selection = tile?.id
+                        selected = tile.flatMap(target)
                         hasFocus = true
-                        if double, let tile { target(tile)?.open() }
+                        if double { selected?.open() }
                     },
                     context: { point in
                         guard current(input), let tile = tile(at: point) else { return nil }
-                        selection = tile.id
-                        return target(tile)?.menu()
+                        selected = target(tile)
+                        return selected?.menu()
                     }
                 )
             }
             .focusable()
             .focusEffectDisabled()
             .focused($hasFocus)
-            .onKeyPress(.escape) { selection = nil; return .handled }
+            .onKeyPress(.escape) { selected = nil; return .handled }
             .onKeyPress(.return) {
                 guard current(input), let selected else { return .ignored }
-                target(selected)?.open()
+                selected.open()
                 return .handled
             }
             .onKeyPress(.delete) {
-                guard current(input), let selected, let actions = target(selected)?.actions,
+                guard current(input), let actions = selected?.actions,
                       actions.canMove else { return .ignored }
                 actions.move()
                 return .handled
             }
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let point): hovered = tile(at: point)
+                case .active(let point):
+                    guard current(input) else { return }
+                    let tile = tile(at: point)
+                    if tile?.id != hovered?.tile.id { hovered = tile.flatMap(target) }
                 case .ended: hovered = nil
                 }
             }
@@ -125,14 +134,14 @@ struct MapView: View {
     }
 
     private func current(_ input: Input) -> Bool {
-        model.tab == .map && displayed == input && disk.inventory?.revision == input.revision
-            && model.selectedDisk === disk
-            && model.query.scope == input.scope && model.settings.showsHiddenFiles == input.hidden
+        model.tab == .map && chart?.input == input && disk.inventory?.revision == input.revision
+            && model.selectedDisk === disk && !disk.isEjecting && disk.scopeID == input.location.access
+            && model.query.scope == input.scope && model.settings.showsHiddenFiles == input.location.hidden
     }
 
     @ViewBuilder private var footer: some View {
-        if let selected, let target = target(selected) {
-            MapSelection(target: target) { selection = nil }
+        if let selected, chart?.input.location == location {
+            MapSelection(target: selected) { self.selected = nil }
         } else {
             HStack(spacing: 8) {
                 Image(systemName: "cursorarrow.click")
@@ -157,12 +166,12 @@ struct MapView: View {
                 .font(.display(14, .semibold))
                 .foregroundStyle(Palette.ink)
             Spacer(minLength: 8)
-            if let hovered, displayed?.revision == revision, let target = target(hovered) {
-                Text(target.name)
+            if let hovered, chart?.input.location == location {
+                Text(hovered.name)
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.inkSoft)
                     .lineLimit(1)
-                Text(ByteText.short(hovered.bytes))
+                Text(ByteText.short(hovered.tile.bytes))
                     .font(.system(size: 12, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(Palette.ink)
@@ -190,21 +199,42 @@ struct MapView: View {
 
     nonisolated private static func render(
         _ input: Input, in inventory: Inventory, children: ChildIndex?
-    ) async -> [Treemap.Tile] {
+    ) async -> Chart? {
         let size = input.size
-        guard size.width > 8, size.height > 8, !Task.isCancelled else { return [] }
-        return Treemap.tiles(
+        guard size.width > 8, size.height > 8, !Task.isCancelled else { return nil }
+        let tiles = Treemap.tiles(
             of: input.scope,
             in: inventory,
             children: children ?? ChildIndex(inventory),
             frame: Treemap.Rectangle(left: 0, top: 0, width: size.width, height: size.height),
-            includeHidden: input.hidden
+            includeHidden: input.location.hidden
         )
+        guard !Task.isCancelled else { return nil }
+        var labels: [Int32: String] = [:]
+        for tile in tiles {
+            let fileLabel = tile.isLeaf && tile.width > 64 && tile.height > 26
+            guard tile.headerHeight > 0 || fileLabel else { continue }
+            labels[tile.id] = tile.label(in: inventory)
+        }
+        return Chart(input: input, tiles: tiles, labels: labels)
+    }
+
+    private func refreshed(_ old: MapTarget?, in next: Chart, inventory: Inventory) -> MapTarget? {
+        guard let old, chart?.input.location == next.input.location, old.deviceID == inventory.deviceID
+        else { return nil }
+        let tile = next.tiles.first { tile in
+            let node = Int(tile.node)
+            guard (old.tile.grouped == 0) == (tile.grouped == 0),
+                  inventory.fileID[node] == old.fileID, old.fileID != 0 || tile.node == old.tile.node
+            else { return false }
+            return inventory.path(of: node) == old.path
+        }
+        return tile.flatMap(target)
     }
 
     /// Last match wins: the deepest tile is drawn last and is the one on top.
     private func tile(at point: CGPoint) -> Treemap.Tile? {
-        tiles.last {
+        chart?.tiles.last {
             point.x >= $0.left && point.x < $0.left + $0.width
                 && point.y >= $0.top && point.y < $0.top + $0.height
         }
@@ -214,8 +244,8 @@ struct MapView: View {
     /// thousands of rectangles, and thousands of SwiftUI views is a second of
     /// layout to draw something that is one pass of fills and strokes.
     private func draw(in context: GraphicsContext) {
-        guard let inventory = disk.inventory(at: revision), displayed?.revision == revision else { return }
-        for tile in tiles {
+        guard let chart else { return }
+        for tile in chart.tiles {
             let rect = CGRect(x: tile.left, y: tile.top, width: tile.width, height: tile.height)
             let path = Path(roundedRect: rect, cornerRadius: tile.width > 8 ? 3 : 1)
             context.fill(path, with: .color(Palette.surface))
@@ -223,11 +253,14 @@ struct MapView: View {
             if tile.width > 3, tile.height > 3 {
                 context.stroke(path, with: .color(Palette.surface.opacity(0.7)), lineWidth: 1)
             }
-            if tile.headerHeight > 0 { folderLabel(tile, in: rect, context: context, inventory: inventory) }
-            guard tile.isLeaf, tile.width > 64, tile.height > 26 else { continue }
-            label(tile, in: rect, context: context, inventory: inventory)
+            guard let name = chart.labels[tile.id] else { continue }
+            if tile.isLeaf {
+                label(tile, in: rect, context: context, name: name)
+            } else {
+                folderLabel(tile, in: rect, context: context, name: name)
+            }
         }
-        if let tile = selected {
+        if let tile = selected?.tile {
             let frame = CGRect(x: tile.left, y: tile.top, width: tile.width, height: tile.height)
             let path = Path(roundedRect: frame.insetBy(dx: 1, dy: 1), cornerRadius: 3)
             context.stroke(path, with: .color(Palette.surface), lineWidth: 5)
@@ -236,13 +269,13 @@ struct MapView: View {
     }
 
     private func folderLabel(
-        _ tile: Treemap.Tile, in rect: CGRect, context: GraphicsContext, inventory: Inventory
+        _ tile: Treemap.Tile, in rect: CGRect, context: GraphicsContext, name: String
     ) {
         var icon = context.resolve(Image(systemName: "folder.fill"))
         icon.shading = .color(Palette.accent)
         context.draw(icon, in: CGRect(x: rect.minX + 8, y: rect.minY + 7, width: 14, height: 11))
         let title = context.resolve(
-            Text(tile.label(in: inventory))
+            Text(name)
                 .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.ink)
         )
         let width = rect.width > 176 ? rect.width - 108 : rect.width - 35
@@ -256,12 +289,10 @@ struct MapView: View {
     }
 
     private func label(
-        _ tile: Treemap.Tile, in rect: CGRect, context: GraphicsContext, inventory: Inventory
+        _ tile: Treemap.Tile, in rect: CGRect, context: GraphicsContext, name: String
     ) {
-        let index = Int(tile.node)
-        guard index < inventory.count else { return }
         var text = context.resolve(
-            Text(tile.label(in: inventory))
+            Text(name)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Palette.ink)
         )
@@ -278,8 +309,8 @@ struct MapView: View {
     }
 
     private func fill(for tile: Treemap.Tile) -> Color {
-        if tile.id == selection { return Palette.accent.opacity(0.35) }
-        if tile.id == hovered?.id { return Palette.accent.opacity(0.30) }
+        if tile.id == selected?.tile.id { return Palette.accent.opacity(0.35) }
+        if tile.id == hovered?.tile.id { return Palette.accent.opacity(0.30) }
         if tile.grouped > 0 { return Palette.inkFaint.opacity(0.12) }
         if !tile.isLeaf { return Palette.accent.opacity(0.12) }
         let step = min(Double(tile.depth), 5) / 5

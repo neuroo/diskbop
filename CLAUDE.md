@@ -927,17 +927,17 @@ The same rule decided both stacks: a name truncated to make room for a figure
 has given up the half somebody recognises the file by, so the size goes on the
 name's line and everything else goes under it.
 
-**The screen is rebuilt whenever the index changes, and that key is load
-bearing.** `filesUpdatedAt` as well as `Inventory.generation`, because a
-generation changes when an index is *built* and deliberately not when one is
-appended to — and a refresh, which is how a file that went to the Trash leaves
-the index, appends. Keyed on the generation alone this screen would go on
-showing the row for a file that is now in the Trash, which is a bug this app
-has had once already. `SpaceBoard` is one value with one key rather than four
-`@State` properties, because the columns, the pass that found the big things
-below and the rows made from it are only ever right together;
-`SpaceViewTests.trashedFilesLeave` builds it the way the screen does and fails
-when the key loses that half.
+**A refresh keeps your place in the folder.** `Inventory.revision` changes on
+every refresh, even when an incremental update keeps the same generation. It
+invalidates the rows and their actions together. `SpaceViewTests.trashedFilesLeave`
+checks that a file sent to the Trash disappears on the next revision.
+
+While the next `SpaceBoard` is being calculated, keep the visible rows and
+the scroll positions for the same path, access grant and visibility settings.
+Keep only display data from the previous revision. Both panes update together
+and only the current revision can act on a file. `SpaceRefreshTests` checks
+this with real tables, including changes above the visible rows. Map and
+By year follow the same rule for their tiles and year bands.
 
 **Carrying the columns across a click was built, measured, and taken out
 again.** The idea was sound and the numbers were not: a click was 63 ms with

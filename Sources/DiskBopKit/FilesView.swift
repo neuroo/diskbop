@@ -29,7 +29,8 @@ struct FilesView: View {
                 Banner(text: notice)
                 Divider().overlay(Palette.cardEdge)
             }
-            if disk.phase == nil, !disk.isMap, let index = disk.inventory,
+            // Coverage describes the results still on screen during a rescan.
+            if !disk.isMap, let index = disk.inventory,
                disk.stoppedAtEntryLimit || !index.isCompletelyCovered {
                 CoverageBar(model: model, disk: disk)
                 Divider().overlay(Palette.cardEdge)
@@ -216,7 +217,7 @@ struct FilesView: View {
     private func screen(_ tab: AppModel.DiskTab, _ inventory: Inventory) -> some View {
         switch tab {
         case .space:
-            SpaceView(model: model, disk: disk, inventory: inventory)
+            SpaceView(model: model, disk: disk, inventory: inventory).id(disk.scopeID)
         case .map:
             MapView(model: model, disk: disk, revision: inventory.revision)
         case .files:

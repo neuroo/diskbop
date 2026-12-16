@@ -28,23 +28,17 @@ struct SpaceViewTests {
         return (model, disk)
     }
 
-    /// Built the way the screen builds it, key and all — so a test of what is
-    /// on screen is also a test of what makes the screen build it again.
+    /// Use the screen's real cache key. All fixtures here fit the synchronous path.
     private func board(_ model: AppModel, _ disk: Disk) throws -> SpaceBoard {
         let inventory = try #require(disk.inventory)
-        var query = FileQuery()
-        query.minimumVisibleBytes = model.settings.minimumVisibleBytes
-        query.includeHidden = model.settings.showsHiddenFiles
-        return SpaceBoard.of(
-            trail: model.trail,
-            in: inventory,
+        let request = SpaceRequest(
+            inventory: inventory,
             children: model.childIndex(for: disk),
-            query: query,
-            key: "\(inventory.generation)-"
-                + "\(disk.filesUpdatedAt?.timeIntervalSinceReferenceDate ?? 0)-"
-                + "\(model.query.scope)-"
-                + "\(model.settings.minimumVisibleBytes)-\(model.settings.showsHiddenFiles)"
+            scope: model.query.scope,
+            minimumVisibleBytes: model.settings.minimumVisibleBytes,
+            includeHidden: model.settings.showsHiddenFiles
         )
+        return try #require(SpaceBoardCache().board(for: request))
     }
 
     private func columns(_ model: AppModel, _ disk: Disk) throws -> [SpaceColumn] {
@@ -222,10 +216,7 @@ struct SpaceViewTests {
         #expect(rows.first?.location == "Build/a/b/c")
     }
 
-    /// An index that is appended to keeps its generation, deliberately — so a
-    /// screen that keys off the generation alone never notices a refresh, and
-    /// a file that went to the Trash stays on screen. This screen asks the
-    /// disk when its files last changed as well.
+    /// An incremental refresh keeps the generation but advances the revision.
     @Test("a file that went to the Trash leaves the screen")
     func trashedFilesLeave() async throws {
         var fixture = try FixtureTree(name: "space-trash")
@@ -251,12 +242,9 @@ struct SpaceViewTests {
 
         let after = try #require(disk.inventory)
         #expect(after.generation == generation, "a refresh appends; it does not rebuild")
-        #expect(disk.filesUpdatedAt != nil, "the screen has nothing else to notice the change by")
+        #expect(after.revision != before.revision)
 
-        // The key has to have moved, or the screen is never asked to build
-        // itself again and goes on showing a row for a file that is now in the
-        // Trash. Nothing else about this refresh moved: same generation, same
-        // folder, same settings.
+        // Same generation, folder and settings. The revision must invalidate the old rows.
         let rebuilt = try board(model, disk)
         #expect(rebuilt.key != key, "nothing would make the screen build again")
         #expect(rebuilt.heavy.map(\.name) == ["keep.bin"])

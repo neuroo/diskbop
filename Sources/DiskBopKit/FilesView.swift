@@ -35,7 +35,7 @@ struct FilesView: View {
                 Divider().overlay(Palette.cardEdge)
             }
             if !model.sift.nodes.isEmpty, let inventory = disk.inventory {
-                SiftView(model: model, disk: disk, inventory: inventory)
+                SiftView(model: model, disk: disk, revision: inventory.revision)
             } else {
                 body(for: model.tab)
             }
@@ -218,7 +218,7 @@ struct FilesView: View {
         case .space:
             SpaceView(model: model, disk: disk, inventory: inventory)
         case .map:
-            MapView(model: model, disk: disk, inventory: inventory)
+            MapView(model: model, disk: disk, revision: inventory.revision)
         case .files:
             content
         case .changes:
@@ -228,14 +228,14 @@ struct FilesView: View {
                 ChangesView(model: model, disk: disk, inventory: inventory)
             }
         case .tools:
-            ToolStorageView(model: model, disk: disk, inventory: inventory)
+            ToolStorageView(model: model, disk: disk)
                 .id(disk.identity)
         case .duplicates:
             DuplicatesView(model: model, disk: disk, inventory: inventory)
         case .media:
             MediaView(model: model, disk: disk, inventory: inventory)
         case .strata:
-            StrataView(model: model, disk: disk, inventory: inventory, children: disk.childIndex)
+            StrataView(model: model, disk: disk, revision: inventory.revision)
         }
     }
 

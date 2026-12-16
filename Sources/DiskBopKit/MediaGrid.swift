@@ -114,7 +114,7 @@ struct MediaGrid: View {
 
     let model: AppModel
     let disk: Disk
-    let inventory: Inventory
+    let revision: UInt64
     let results: MediaResults
     let events: [MediaEvents.Event]
     /// What is already on another disk, by event, worked out once by the
@@ -131,22 +131,29 @@ struct MediaGrid: View {
         [GridItem(.adaptive(minimum: cellSize, maximum: cellSize * 1.6), spacing: 8)]
     }
 
+    private var inventory: Inventory? {
+        guard model.selectedDisk === disk, model.tab == .media else { return nil }
+        return disk.inventory(at: revision)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            grid
-                .focusable()
-                .focusEffectDisabled()
-                .onKeyPress(.leftArrow) { move(-1); return .handled }
-                .onKeyPress(.rightArrow) { move(1); return .handled }
-                .onKeyPress(.space) { toggleChosen(); return .handled }
-                .onKeyPress(.return) { openFocused(); return .handled }
-                .onKeyPress(.delete) { trashFocused(); return .handled }
-                .onKeyPress(KeyEquivalent("y"), phases: .down) { press in
-                    guard press.modifiers.contains(.command) else { return .ignored }
-                    quickLookFocused()
-                    return .handled
-                }
-            if isShowingDetails, let focused {
+            if let inventory {
+                grid(in: inventory)
+                    .focusable()
+                    .focusEffectDisabled()
+                    .onKeyPress(.leftArrow) { move(-1); return .handled }
+                    .onKeyPress(.rightArrow) { move(1); return .handled }
+                    .onKeyPress(.space) { toggleChosen(); return .handled }
+                    .onKeyPress(.return) { openFocused(); return .handled }
+                    .onKeyPress(.delete) { trashFocused(); return .handled }
+                    .onKeyPress(KeyEquivalent("y"), phases: .down) { press in
+                        guard press.modifiers.contains(.command) else { return .ignored }
+                        quickLookFocused()
+                        return .handled
+                    }
+            }
+            if isShowingDetails, let focused, let inventory, focused > 0, focused < inventory.count {
                 Divider().overlay(Palette.cardEdge)
                 MediaDetails(
                     model: model,
@@ -158,13 +165,13 @@ struct MediaGrid: View {
             }
         }
         .onKeyPress(KeyEquivalent("i"), phases: .down) { press in
-            guard press.modifiers.contains(.command) else { return .ignored }
+            guard inventory != nil, press.modifiers.contains(.command) else { return .ignored }
             isShowingDetails.toggle()
             return .handled
         }
     }
 
-    private var grid: some View {
+    private func grid(in inventory: Inventory) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
                 if let note = lens.note {
@@ -175,7 +182,7 @@ struct MediaGrid: View {
                 }
                 ForEach(events) { event in
                     Section {
-                        grid(of: event.nodes)
+                        grid(of: event.nodes, in: inventory)
                     } header: {
                         EventHeading(
                             model: model,
@@ -212,7 +219,7 @@ struct MediaGrid: View {
         return nodes.filter { !hidden.contains($0) }
     }
 
-    private func grid(of nodes: [Int32]) -> some View {
+    private func grid(of nodes: [Int32], in inventory: Inventory) -> some View {
         LazyVGrid(columns: columns, spacing: 8) {
             ForEach(shown(nodes), id: \.self) { node in
                 MediaCell(
@@ -253,6 +260,7 @@ struct MediaGrid: View {
     private var order: [Int32] { events.flatMap { shown($0.nodes) } }
 
     private func move(_ offset: Int) {
+        guard inventory != nil else { return }
         let nodes = order
         guard !nodes.isEmpty else { return }
         guard let focused, let index = nodes.firstIndex(of: focused) else {
@@ -265,23 +273,23 @@ struct MediaGrid: View {
     }
 
     private func toggleChosen() {
-        guard let focused else { return }
+        guard let focused, let inventory else { return }
         model.review.toggle(node: focused, in: inventory)
     }
 
     private func openFocused() {
-        guard let focused else { return }
+        guard let focused, inventory != nil else { return }
         model.sift([focused], on: disk, stacks: results.stacks)
     }
 
     private func trashFocused() {
-        guard let focused, !disk.isMap else { return }
+        guard let focused, !disk.isMap, inventory != nil else { return }
         model.requestTrash([focused])
     }
 
     /// The system panel, which is what ⌘Y means everywhere else on the Mac.
     private func quickLookFocused() {
-        guard let focused, !disk.isMap else { return }
+        guard let focused, !disk.isMap, let inventory, focused > 0, focused < inventory.count else { return }
         QuickLookPanel.shared.toggle(
             inventory.path(of: Int(focused)),
             isCloudOnly: inventory.flags(of: Int(focused)).contains(.dataless)

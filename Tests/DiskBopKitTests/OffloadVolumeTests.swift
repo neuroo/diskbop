@@ -79,9 +79,25 @@ struct OffloadVolumeTests {
             return nil
         }
 
+        // macOS can briefly keep a new copy open. Recheck ownership on
+        // every attempt because device numbers can be reused after eject.
+        private func detachWhenIdle() throws {
+            let retries = 4
+            for attempt in 0...retries {
+                guard let device = try attachedDevice() else { return }
+                do {
+                    try Self.run(["detach", device])
+                    return
+                } catch let error as NSError where error.domain == "DiskBopTests"
+                    && error.code == Int(EBUSY) && attempt < retries {
+                    Thread.sleep(forTimeInterval: 0.25 * Double(attempt + 1))
+                }
+            }
+        }
+
         func detach() {
             do {
-                if let device = try attachedDevice() { try Self.run(["detach", device]) }
+                try detachWhenIdle()
                 try #require(try attachedDevice() == nil)
                 // Never recursively delete a path that held a mounted drive.
                 if FileManager.default.fileExists(atPath: volume.path) {

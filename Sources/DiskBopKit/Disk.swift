@@ -56,6 +56,13 @@ final class Disk: Identifiable {
         }
     }
 
+    /// Keyboard and menu callbacks can outlive their view. Carry the revision
+    /// into the callback and look up its inventory only while handling the event.
+    func inventory(at revision: UInt64) -> Inventory? {
+        guard let inventory, inventory.revision == revision else { return nil }
+        return inventory
+    }
+
     /// Retain the small report between visits, never a second inventory.
     @ObservationIgnored var tools: (home: String, report: ToolStorage.Report)?
     @ObservationIgnored var toolTask: Task<Void, Never>?

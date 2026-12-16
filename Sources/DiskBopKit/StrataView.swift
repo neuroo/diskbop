@@ -15,11 +15,7 @@ struct StrataView: View {
 
     let model: AppModel
     let disk: Disk
-    let inventory: Inventory
-    /// The disk's own parent-to-children index. Without it this screen builds
-    /// one of its own every time it appears, which on a big disk is ten times
-    /// the cost of the pass it is here to do.
-    var children: ChildIndex?
+    let revision: UInt64
 
     @State private var strata = Strata.empty
     /// The rows for the year in view, worked out when it changes rather than
@@ -45,7 +41,7 @@ struct StrataView: View {
 
     private var input: YearInput {
         YearInput(
-            revision: inventory.revision,
+            revision: revision,
             scope: model.query.scope,
             hidden: model.settings.showsHiddenFiles
         )
@@ -70,7 +66,11 @@ struct StrataView: View {
                 HStack(spacing: 0) {
                     years
                     Divider().overlay(Palette.cardEdge)
-                    if loadedRows == rowInput { files } else { loading }
+                    if loadedRows == rowInput, let inventory = disk.inventory(at: revision) {
+                        files(in: inventory)
+                    } else {
+                        loading
+                    }
                 }
                 Divider().overlay(Palette.cardEdge)
                 footer
@@ -78,17 +78,22 @@ struct StrataView: View {
         }
         .task(id: input) {
             let request = input
-            let result = await Self.bands(request, in: inventory, children: children)
-            guard !Task.isCancelled, request == input else { return }
+            guard let inventory = disk.inventory(at: revision) else { return }
+            let result = await Self.bands(request, in: inventory, children: disk.childIndex)
+            guard !Task.isCancelled, request == input, disk.inventory?.revision == revision else { return }
             if displayed?.scope != request.scope { focused = nil }
             strata = result
             displayed = request
         }
         .task(id: rowInput) {
-            guard let request = rowInput, let chosen else { return }
+            guard let request = rowInput, let chosen, let inventory = disk.inventory(at: revision) else {
+                return
+            }
             let query = yearQuery(chosen)
-            let results = await InventoryQuery.search(query, on: inventory, limit: 60, children: children)
-            guard !Task.isCancelled, request == rowInput else { return }
+            let results = await InventoryQuery.search(
+                query, on: inventory, limit: 60, children: disk.childIndex
+            )
+            guard !Task.isCancelled, request == rowInput, disk.inventory?.revision == revision else { return }
             rows = SpaceColumns.heavyRows(nodes: results.nodes, in: inventory, under: request.input.scope)
             loadedRows = request
         }
@@ -173,7 +178,7 @@ struct StrataView: View {
     /// find out "what", which is where its usefulness leaked away. These are
     /// the same rows the Space screen lists, and they tick into the same
     /// review list.
-    private var files: some View {
+    private func files(in inventory: Inventory) -> some View {
         HeavyFiles(
             model: model,
             disk: disk,
@@ -181,7 +186,7 @@ struct StrataView: View {
             rows: rows,
             location: "\(inventory.revision)-\(model.query.scope)-\(chosen?.id ?? -1)",
             isCurrent: { [shown = loadedRows] in
-                model.selectedDisk === disk && shown != nil && shown == rowInput
+                current && shown != nil && shown == rowInput
             },
             title: chosen.map { "Files last changed in \($0.label.lowercased())" }
                 ?? "Files by year",
@@ -232,8 +237,13 @@ struct StrataView: View {
         return .between(from: from, to: to)
     }
 
+    private var current: Bool {
+        model.selectedDisk === disk && model.tab == .strata
+            && displayed == input && disk.inventory?.revision == revision
+    }
+
     private func move(_ offset: Int) {
-        guard !strata.bands.isEmpty else { return }
+        guard current, !strata.bands.isEmpty else { return }
         guard let focused, let index = strata.bands.firstIndex(where: { $0.id == focused }) else {
             self.focused = strata.bands.first?.id
             return
@@ -279,7 +289,7 @@ struct StrataView: View {
     /// are on this screen now, so this is for going on to do something the
     /// full list does — sorting another way, or narrowing by kind.
     private func open(_ band: Strata.Band) {
-        guard displayed == input else { return }
+        guard current else { return }
         model.query = yearQuery(band)
         model.tab = .files
         model.runQuery()

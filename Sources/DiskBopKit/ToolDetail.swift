@@ -11,7 +11,8 @@ struct ToolDetail: View {
     let model: AppModel
     let disk: Disk
     let tool: ToolStorage.Tool
-    let inventory: Inventory
+    let generation: UInt64
+    let revision: UInt64
     let home: String
     let canReveal: Bool
     let onExplore: (ToolFileSearch) -> Void
@@ -53,6 +54,7 @@ struct ToolDetail: View {
                     let owner = tool.kind == nil ? tool.name : nil
                     onExplore(ToolFileSearch(scope: .nested, owner: owner, kind: selected))
                 } label: { Image(systemName: "doc.text.magnifyingglass") }
+                    .disabled(disk.inventory?.revision != revision)
                     .help("Find files in this group").accessibilityLabel("Find files in this group")
             }
             .padding(.horizontal, 18).padding(.vertical, 14)
@@ -88,8 +90,19 @@ struct ToolDetail: View {
         .padding(.top, 10)
     }
 
-    private func location(_ item: ToolStorage.Location, reservesReview: Bool) -> some View {
+    @ViewBuilder private func location(_ item: ToolStorage.Location, reservesReview: Bool) -> some View {
+        if let inventory = disk.inventory, inventory.generation == generation,
+           item.node > 0, Int(item.node) < inventory.count {
+            row(item, in: inventory, reservesReview: reservesReview)
+                .disabled(inventory.revision != revision)
+        }
+    }
+
+    private func row(
+        _ item: ToolStorage.Location, in inventory: Inventory, reservesReview: Bool
+    ) -> some View {
         let node = Int(item.node)
+        let actions = inventory.revision == revision ? ItemActions(model, disk, inventory, item.node) : nil
         let path = inventory.path(of: node)
         let short = path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
         let opens = InventoryQuery.isNavigable(item.node, in: inventory)
@@ -120,15 +133,15 @@ struct ToolDetail: View {
                     Color.clear.frame(width: 84, height: 1)
                 }
             }
-            if canReveal {
-                Button { TrashService.reveal(path) } label: { Image(systemName: "arrow.up.forward.app") }
+            if canReveal, let actions {
+                Button(action: actions.reveal) { Image(systemName: "arrow.up.forward.app") }
                     .buttonStyle(.plain).foregroundStyle(Palette.inkSoft)
                     .help("Show in Finder").accessibilityLabel("Show in Finder")
             }
         }
         .contextMenu {
             if opens { Button("Explore Folder") { onOpen(item, false) } }
-            ItemCommands(actions: ItemActions(model, disk, inventory, item.node), showsOpen: false)
+            if let actions { ItemCommands(actions: actions, showsOpen: false) }
             Button("Copy path") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(path, forType: .string)

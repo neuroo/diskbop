@@ -46,22 +46,48 @@ final class MapSurface: NSView {
     }
 }
 
+extension Treemap.Tile {
+    @MainActor func label(in inventory: Inventory) -> String {
+        grouped > 0 ? "\(Count.items(grouped)) grouped" : inventory.name(of: Int(node))
+    }
+}
+
 @MainActor
 struct MapTarget {
-    let model: AppModel
-    let disk: Disk
-    let inventory: Inventory
+    private let model: AppModel
+    private let disk: Disk
+    private let scope: UUID
+    private let revision: UInt64
     let tile: Treemap.Tile
+
+    init(model: AppModel, disk: Disk, inventory: Inventory, tile: Treemap.Tile) {
+        self.model = model
+        self.disk = disk
+        scope = disk.scopeID
+        revision = inventory.revision
+        self.tile = tile
+    }
+
+    private var inventory: Inventory? {
+        guard model.selectedDisk === disk, model.tab == .map, !disk.isEjecting,
+              disk.scopeID == scope, let inventory = disk.inventory(at: revision),
+              tile.node >= 0, Int(tile.node) < inventory.count else { return nil }
+        return inventory
+    }
 
     var actions: ItemActions? {
         // A remainder box contains a *subset* of the parent. Its node is
         // useful for navigation only, never for a selection or Trash request.
-        guard tile.grouped == 0 else { return nil }
+        guard tile.grouped == 0, let inventory else { return nil }
         return ItemActions(model, disk, inventory, tile.node)
     }
 
-    var name: String {
-        tile.grouped > 0 ? "\(Count.items(tile.grouped)) grouped" : inventory.name(of: Int(tile.node))
+    var name: String { inventory.map { tile.label(in: $0) } ?? "" }
+    var path: String { inventory?.path(of: Int(tile.node)) ?? "" }
+
+    var icon: String {
+        if tile.grouped > 0 { return "square.grid.2x2" }
+        return inventory?.isDirectory(Int(tile.node)) == true ? "folder" : "doc"
     }
 
     var openTitle: String {
@@ -70,10 +96,9 @@ struct MapTarget {
     }
 
     func open() {
-        guard model.selectedDisk === disk, disk.inventory?.revision == inventory.revision else { return }
         if let actions {
             if actions.canOpen { actions.open() } else { actions.reveal() }
-        } else if InventoryQuery.isNavigable(tile.node, in: inventory) {
+        } else if tile.grouped > 0, let inventory, InventoryQuery.isNavigable(tile.node, in: inventory) {
             model.query = FileQuery()
             model.open(folder: tile.node)
             model.tab = .files
@@ -81,7 +106,8 @@ struct MapTarget {
     }
 
     func menu() -> NSMenu? {
-        if let actions { return actions.menu(showParent: true) }
+        if tile.grouped == 0 { return actions?.menu(showParent: true) }
+        guard let inventory, InventoryQuery.isNavigable(tile.node, in: inventory) else { return nil }
         let menu = NSMenu()
         menu.addItem(ActionItem(openTitle, "list.bullet", open))
         return menu
@@ -94,9 +120,9 @@ struct MapSelection: View {
 
     var body: some View {
         let actions = target.actions
-        let path = target.inventory.path(of: Int(target.tile.node))
+        let path = target.path
         HStack(spacing: 10) {
-            Image(systemName: icon)
+            Image(systemName: target.icon)
                 .foregroundStyle(Palette.accent)
                 .font(.system(size: 19))
             VStack(alignment: .leading, spacing: 3) {
@@ -128,10 +154,5 @@ struct MapSelection: View {
             .help("Clear selection").accessibilityLabel("Clear selection")
         }
         .font(.system(size: 12))
-    }
-
-    private var icon: String {
-        if target.tile.grouped > 0 { return "square.grid.2x2" }
-        return target.inventory.isDirectory(Int(target.tile.node)) ? "folder" : "doc"
     }
 }

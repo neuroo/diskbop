@@ -11,6 +11,37 @@ import DiskBopCore
 @MainActor
 @Suite("Reuse indexed AI storage without extra disk walks")
 struct ToolPreparationTests {
+    @Test("An inspector holds its scan only while open and rejects stale rows and changed grants")
+    func inspectionLifetime() throws {
+        let model = SampleDisks.toolsModel()
+        defer { model.stop() }
+        let disk = try #require(model.selectedDisk)
+        let scope = disk.scopeID
+        let revision = try #require(disk.inventory?.revision)
+        var column = try #require(disk.inventory?.nameOffset)
+        let inspection = ToolInspection()
+        let id = try #require(inspection.open(on: disk, scope: scope, revision: revision))
+        #expect(inspection.open(on: disk, scope: scope, revision: revision) == nil)
+
+        disk.inventory = SampleDisks.inventory()
+        let next = try #require(disk.inventory)
+        #expect(inspection.snapshot?.id == id)
+        #expect(inspection.snapshot?.inventory.revision == revision)
+        inspection.close()
+        #expect(inspection.snapshot == nil)
+        let before = column.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        let after = column.withUnsafeMutableBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        #expect(before == after)
+
+        #expect(inspection.open(on: disk, scope: scope, revision: next.revision) == nil)
+        disk.childIndex = ChildIndex(next)
+        #expect(inspection.open(on: disk, scope: scope, revision: revision) == nil)
+        disk.scopeID = UUID()
+        #expect(inspection.open(on: disk, scope: scope, revision: next.revision) == nil)
+        #expect(inspection.open(on: disk, scope: disk.scopeID, revision: next.revision) != nil)
+        inspection.close()
+    }
+
     @Test("Opening the view preempts passive analysis and only the active view counts old files")
     func foreground() async throws {
         let model = SampleDisks.toolsModel()

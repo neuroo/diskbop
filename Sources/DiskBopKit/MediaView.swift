@@ -265,7 +265,7 @@ struct MediaView: View {
             MediaGrid(
                 model: model,
                 disk: disk,
-                inventory: inventory,
+                revision: inventory.revision,
                 results: results,
                 events: events,
                 elsewhere: elsewhere,

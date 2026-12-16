@@ -45,40 +45,61 @@ struct ToolSetupView: View {
     }
 }
 
+/// The inspector can keep showing an earlier scan while the watcher runs.
+/// SwiftUI retains previous sheet values, so only the open sheet owns the index.
+@MainActor
+final class ToolInspection {
+    struct Snapshot {
+        let id = UUID()
+        let inventory: Inventory
+        let children: ChildIndex
+    }
+
+    private(set) var snapshot: Snapshot?
+
+    func open(on disk: Disk, scope: UUID, revision: UInt64) -> UUID? {
+        guard snapshot == nil, disk.scopeID == scope, let inventory = disk.inventory(at: revision),
+              let children = disk.childIndex, children.accounts(for: inventory) else { return nil }
+        let next = Snapshot(inventory: inventory, children: children)
+        snapshot = next
+        return next.id
+    }
+
+    func close() { snapshot = nil }
+}
+
 struct ToolStorageView: View {
     let model: AppModel
     let disk: Disk
-    let inventory: Inventory
 
     @State var byType = false
     @State private var typeGroups: [ToolStorage.Tool]?
     @State private var visibleTool: String?
     @State private var search = ""
     @State private var pendingMove: ItemActions?
+    @State private var inspection = ToolInspection()
     @State private var sheet: DetailSheet?
     @State private var loaded: Loaded?
     @State private var available: Int64?
 
     private struct DetailSheet: Identifiable {
-        let id = UUID()
-        let scope: UUID
-        let tool: String
+        let id: UUID
         let location: ToolStorage.Location?
         let loaded: Loaded
         let review: Bool
-        var filter = ToolFileSearch(scope: .nested)
+        let filter: ToolFileSearch
     }
 
     private struct Loaded {
         let id = UUID()
-        let index: Inventory
+        let scope: UUID
+        let generation: UInt64
         let key: UInt64
         let report: ToolStorage.Report
-        let children: ChildIndex
     }
 
     private struct Request: Equatable {
-        let revision: UInt64
+        let revision: UInt64?
         let home: String
         let folders: [String: String]
         let scope: UUID
@@ -86,7 +107,7 @@ struct ToolStorageView: View {
     }
 
     var body: some View {
-        let key = inventory.revision
+        let key = disk.inventory?.revision
         let request = Request(
             revision: key,
             home: model.userHome,
@@ -95,8 +116,7 @@ struct ToolStorageView: View {
             canReview: disk.allowsFileChanges
         )
         VStack(alignment: .leading, spacing: 0) {
-            if let loaded, loaded.index.rootPath == inventory.rootPath,
-               loaded.index.generation == inventory.generation {
+            if let loaded, loaded.scope == disk.scopeID, loaded.generation == disk.inventory?.generation {
                 heading(loaded)
                 Divider()
                 if loaded.report.tools.isEmpty {
@@ -125,20 +145,15 @@ struct ToolStorageView: View {
                                 model: model,
                                 disk: disk,
                                 tool: tool,
-                                inventory: loaded.index,
+                                generation: loaded.generation,
+                                revision: loaded.key,
                                 home: model.userHome,
                                 canReveal: disk.volume.isMounted && disk.accessURL != nil &&
                                     loaded.key == key,
-                                onExplore: { filter in explore(loaded, filter: filter) },
+                                onExplore: { filter in present(loaded, filter: filter) },
                                 canReview: disk.allowsFileChanges && loaded.key == key,
                                 onOpen: { item, review in
-                                    sheet = DetailSheet(
-                                        scope: disk.scopeID,
-                                        tool: item.owner,
-                                        location: item,
-                                        loaded: loaded,
-                                        review: review
-                                    )
+                                    present(loaded, location: item, review: review)
                                 }
                             )
                             .id(tool.id)
@@ -157,26 +172,9 @@ struct ToolStorageView: View {
         }
         .background(Palette.surface)
         .sheet(item: $sheet, onDismiss: finishInspector) { detail in
-            if detail.review {
-                ToolFilePicker(
-                    model: model,
-                    disk: disk,
-                    inventory: detail.loaded.index,
-                    children: detail.loaded.children,
-                    source: detail.location.map { .folder($0, detail.tool) } ?? .all(detail.loaded.report)
-                )
-            } else {
-                ToolInspector(
-                    disk: disk,
-                    location: detail.location,
-                    inventory: detail.loaded.index,
-                    children: detail.loaded.children,
-                    tool: detail.tool,
-                    report: detail.location == nil ? detail.loaded.report : nil,
-                    filter: detail.location == nil ? detail.filter : .init(),
-                    model: model,
-                    onMove: { pendingMove = $0; sheet = nil }
-                )
+            if let snapshot = inspection.snapshot, snapshot.id == detail.id,
+               detail.loaded.scope == disk.scopeID {
+                inspector(detail, snapshot: snapshot)
             }
         }
         .onChange(of: byType) { search = ""; visibleTool = nil }
@@ -187,7 +185,8 @@ struct ToolStorageView: View {
             typeGroups = groups
         }
         .task(id: request) {
-            if let sheet, sheet.scope != disk.scopeID { self.sheet = nil }
+            if let sheet, sheet.loaded.scope != disk.scopeID { self.sheet = nil }
+            guard let inventory = disk.inventory, inventory.revision == key else { return }
             let children: ChildIndex
             if let cached = disk.childIndex, cached.accounts(for: inventory) {
                 children = cached
@@ -202,7 +201,12 @@ struct ToolStorageView: View {
             if disk.childIndex?.accounts(for: current) != true { disk.childIndex = children }
             available = nil
             typeGroups = nil
-            loaded = Loaded(index: inventory, key: key, report: report, children: children)
+            loaded = Loaded(
+                scope: request.scope,
+                generation: inventory.generation,
+                key: inventory.revision,
+                report: report
+            )
             let bytes = await model.toolCandidates(
                 on: disk, inventory: inventory, children: children, report: report
             )
@@ -216,19 +220,45 @@ struct ToolStorageView: View {
     }
 
     private func finishInspector() {
+        inspection.close()
         pendingMove?.move()
         pendingMove = nil
     }
 
-    private func explore(_ loaded: Loaded, filter: ToolFileSearch) {
-        sheet = DetailSheet(
-            scope: disk.scopeID,
-            tool: "",
-            location: nil,
-            loaded: loaded,
-            review: false,
-            filter: filter
-        )
+    private func present(
+        _ loaded: Loaded,
+        location: ToolStorage.Location? = nil,
+        review: Bool = false,
+        filter: ToolFileSearch = .init(scope: .nested)
+    ) {
+        guard sheet == nil, model.selectedDisk === disk, model.tab == .tools,
+              let id = inspection.open(on: disk, scope: loaded.scope, revision: loaded.key) else { return }
+        sheet = DetailSheet(id: id, location: location, loaded: loaded, review: review, filter: filter)
+    }
+
+    @ViewBuilder
+    private func inspector(_ detail: DetailSheet, snapshot: ToolInspection.Snapshot) -> some View {
+        if detail.review {
+            ToolFilePicker(
+                model: model,
+                disk: disk,
+                inventory: snapshot.inventory,
+                children: snapshot.children,
+                source: detail.location.map { .folder($0, $0.owner) } ?? .all(detail.loaded.report)
+            )
+        } else {
+            ToolInspector(
+                disk: disk,
+                location: detail.location,
+                inventory: snapshot.inventory,
+                children: snapshot.children,
+                tool: detail.location?.owner ?? "",
+                report: detail.location == nil ? detail.loaded.report : nil,
+                filter: detail.location == nil ? detail.filter : .init(),
+                model: model,
+                onMove: { pendingMove = $0; sheet = nil }
+            )
+        }
     }
 
     private func heading(_ loaded: Loaded) -> some View {
@@ -246,25 +276,20 @@ struct ToolStorageView: View {
             }
             Spacer(minLength: 0)
             if count > 0 {
-                Button("All files…") { explore(loaded, filter: .init(scope: .nested)) }
+                Button("All files…") { present(loaded) }
                     .buttonStyle(.bopSoft).fixedSize()
+                    .disabled(disk.inventory?.revision != loaded.key)
                     .help("Find files by name, size and date across all tools")
             }
             if let available, disk.allowsFileChanges, available > 0 {
                 Button {
-                    sheet = DetailSheet(
-                        scope: disk.scopeID,
-                        tool: "",
-                        location: nil,
-                        loaded: loaded,
-                        review: true
-                    )
+                    present(loaded, review: true)
                 } label: {
                     Text("Review \(ByteText.short(available)) of caches & logs…").lineLimit(1)
                 }
                 .buttonStyle(.bopSoft)
                 .fixedSize()
-                .disabled(inventory.revision != loaded.key)
+                .disabled(disk.inventory?.revision != loaded.key)
                 .help("Review local caches and logs last changed over 30 days ago, across all tools")
                 .accessibilityHint("Show old caches and logs across all tools")
             }

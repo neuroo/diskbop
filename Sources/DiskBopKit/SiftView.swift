@@ -19,7 +19,7 @@ struct SiftView: View {
 
     let model: AppModel
     let disk: Disk
-    let inventory: Inventory
+    let revision: UInt64
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// "Shares its storage with…", for the item being looked at.
@@ -30,6 +30,12 @@ struct SiftView: View {
     @State private var sharedPhrase: String?
 
     private var nodes: [Int32] { model.sift.nodes }
+    private var inventory: Inventory? {
+        guard model.selectedDisk === disk, let inventory = disk.inventory(at: revision),
+              inventory.generation == model.sift.generation else { return nil }
+        return inventory
+    }
+
     private var node: Int32? {
         guard model.sift.index >= 0, model.sift.index < nodes.count else { return nil }
         return nodes[model.sift.index]
@@ -39,10 +45,10 @@ struct SiftView: View {
         VStack(spacing: 0) {
             top
             Divider().overlay(Palette.cardEdge)
-            if let node {
-                preview(node)
-                facts(node)
-                filmstrip
+            if let node, let inventory {
+                preview(node, in: inventory)
+                facts(node, in: inventory)
+                filmstrip(in: inventory)
             } else {
                 Spacer()
             }
@@ -53,12 +59,16 @@ struct SiftView: View {
         .onKeyPress(.leftArrow) { move(-1); return .handled }
         .onKeyPress(.rightArrow) { move(1); return .handled }
         .onKeyPress(.space) { choose(); return .handled }
-        .onKeyPress(.escape) { model.leaveSift(); return .handled }
+        .onKeyPress(.escape) {
+            guard inventory != nil else { return .ignored }
+            model.leaveSift()
+            return .handled
+        }
         .onKeyPress(.delete) { trash(); return .handled }
         .onKeyPress(KeyEquivalent("k")) { markLookedAt(); return .handled }
         .onKeyPress(KeyEquivalent("y"), phases: .down) { press in
             guard press.modifiers.contains(.command) else { return .ignored }
-            if let node {
+            if let node, let inventory {
                 QuickLookPanel.shared.toggle(
                     inventory.path(of: Int(node)),
                     isCloudOnly: inventory.flags(of: Int(node)).contains(.dataless)
@@ -92,7 +102,7 @@ struct SiftView: View {
     }
 
     @ViewBuilder
-    private func preview(_ node: Int32) -> some View {
+    private func preview(_ node: Int32, in inventory: Inventory) -> some View {
         let at = Int(node)
         let path = inventory.path(of: at)
         if !FileManager.default.fileExists(atPath: path) {
@@ -128,7 +138,7 @@ struct SiftView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func facts(_ node: Int32) -> some View {
+    private func facts(_ node: Int32, in inventory: Inventory) -> some View {
         let at = Int(node)
         let entry = disk.mediaTable[inventory.fileID[at]]
         return VStack(alignment: .leading, spacing: 4) {
@@ -152,7 +162,7 @@ struct SiftView: View {
                 }
                 Spacer(minLength: 0)
             }
-            Text(line(at, entry: entry))
+            Text(line(at, in: inventory, entry: entry))
                 .font(.system(size: 11))
                 .foregroundStyle(Palette.inkSoft)
             if let twin = model.twinPhrase(for: node) {
@@ -177,7 +187,7 @@ struct SiftView: View {
         .task(id: node) { sharedPhrase = inventory.sharedStoragePhrase(for: at) }
     }
 
-    private func line(_ at: Int, entry: MediaTable.Entry?) -> String {
+    private func line(_ at: Int, in inventory: Inventory, entry: MediaTable.Entry?) -> String {
         var parts = [ByteText.short(inventory.allocatedSize[at])]
         if let entry, entry.width > 0 {
             parts.append("\(entry.width) × \(entry.height)")
@@ -220,7 +230,7 @@ struct SiftView: View {
         }
     }
 
-    private var filmstrip: some View {
+    private func filmstrip(in inventory: Inventory) -> some View {
         ScrollViewReader { scroller in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -264,25 +274,25 @@ struct SiftView: View {
 
     private func move(_ offset: Int) {
         let next = model.sift.index + offset
-        guard next >= 0, next < nodes.count else { return }
+        guard inventory != nil, next >= 0, next < nodes.count else { return }
         model.sift.index = next
     }
 
     /// Choosing does not advance. Advancing after a decision is how a key
     /// pressed twice chooses two things.
     private func choose() {
-        guard let node else { return }
+        guard let node, let inventory else { return }
         model.review.toggle(node: node, in: inventory)
     }
 
     private func markLookedAt() {
-        guard let node else { return }
+        guard let node, let inventory else { return }
         let already = disk.mediaTable[inventory.fileID[Int(node)]]?.wasLookedAt == true
         model.markLookedAt(node, on: disk, at: already ? nil : Date())
     }
 
     private func trash() {
-        guard let node, !disk.isMap else { return }
+        guard inventory != nil, let node, !disk.isMap else { return }
         model.requestTrash([node])
     }
 }

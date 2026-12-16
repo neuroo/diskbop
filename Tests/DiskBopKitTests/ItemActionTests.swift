@@ -13,7 +13,11 @@ import Testing
 @MainActor
 @Suite("Direct actions on live files", .serialized)
 struct ItemActionTests {
-    init() { ModelFixtures.useScratchHome() }
+    init() {
+        ModelFixtures.useScratchHome()
+        // Standalone menu tests also need AppKit to dispatch their actions.
+        _ = NSApplication.shared
+    }
 
     private struct Live {
         let model: AppModel
@@ -71,7 +75,7 @@ struct ItemActionTests {
         let model = live.model
         let disk = live.disk
         let inventory = live.inventory
-        let host = NSHostingView(rootView: MapView(model: model, disk: disk, inventory: inventory))
+        let host = NSHostingView(rootView: MapView(model: model, disk: disk, revision: inventory.revision))
         host.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
         let window = window(for: host)
         window.contentView = host
@@ -159,6 +163,56 @@ struct ItemActionTests {
         #expect(FileManager.default.fileExists(atPath: inventory.path(of: Int(nearby))))
     }
 
+    private func groupedTarget(_ live: Live, parent: Int32) -> MapTarget {
+        let tile = Treemap.Tile(
+            node: parent,
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 100,
+            depth: 1,
+            isLeaf: true,
+            grouped: 85,
+            bytes: 1_000
+        )
+        return MapTarget(model: live.model, disk: live.disk, inventory: live.inventory, tile: tile)
+    }
+
+    @Test("Open menus release the old index and cannot act on a replacement at the same row")
+    func replacedIndex() throws {
+        var fixture = try FixtureTree(name: "menu-index")
+        defer { fixture.remove() }
+        try fixture.file("first", bytes: 4_096)
+
+        func openMenus() throws -> (AppModel, (item: NSMenu, group: NSMenu)) {
+            let live = try live(fixture.root)
+            let menu = try #require(ItemActions(live.model, live.disk, live.inventory, 1).menu())
+            let group = try #require(groupedTarget(live, parent: 0).menu())
+            return (live.model, (menu, group))
+        }
+
+        let (model, menus) = try openMenus()
+        let disk = try #require(model.selectedDisk)
+        var column = try #require(disk.inventory?.nameOffset)
+        let move = menus.item.indexOfItem(withTitle: "Move to Trash…")
+        try #require(move >= 0)
+        try FileManager.default.moveItem(
+            at: fixture.root.appending(path: "first"), to: fixture.root.appending(path: "second")
+        )
+        disk.inventory = try Scan.run(root: fixture.root).get().inventory
+        disk.childIndex = disk.inventory.map(ChildIndex.init)
+        menus.item.performActionForItem(at: move)
+        menus.group.performActionForItem(at: 0)
+        #expect(model.tab == .map)
+        #expect(model.pendingTrash.isEmpty)
+        #expect(disk.inventory?.name(of: 1) == "second")
+
+        // A retained inventory forces Swift to copy the column on its first mutation.
+        let before = column.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        let after = column.withUnsafeMutableBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        withExtendedLifetime(menus) { #expect(before == after) }
+    }
+
     @Test("An open menu cannot act through a refresh, a different disk or a new grant")
     func outdated() throws {
         var fixture = try FixtureTree(name: "map-stale")
@@ -205,22 +259,15 @@ struct ItemActionTests {
         let live = try live(fixture.root)
         let model = live.model
         let disk = live.disk
-        let inventory = live.inventory
-        let tile = Treemap.Tile(
-            node: 1,
-            left: 0,
-            top: 0,
-            width: 100,
-            height: 100,
-            depth: 1,
-            isLeaf: true,
-            grouped: 85,
-            bytes: 1_000
-        )
-        let target = MapTarget(model: model, disk: disk, inventory: inventory, tile: tile)
+        let target = groupedTarget(live, parent: 1)
         #expect(target.actions == nil)
         let menu = try #require(target.menu())
         #expect(menu.items.map(\.title) == ["Show Files"])
+        let grant = disk.scopeID
+        disk.scopeID = UUID()
+        menu.performActionForItem(at: 0)
+        #expect(model.tab == .map && model.query.scope == 0)
+        disk.scopeID = grant
         menu.performActionForItem(at: 0)
         #expect(model.tab == .files && model.query.scope == 1)
         #expect(model.review.isEmpty && model.pendingTrash.isEmpty)

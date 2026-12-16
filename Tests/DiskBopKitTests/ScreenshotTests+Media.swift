@@ -77,7 +77,7 @@ extension ScreenshotTests {
         let media = ModelFixtures.mediaSet(on: disk, in: model)
         model.sift(media.items.map(\.node), on: disk)
         try await renderBoth(
-            SiftView(model: model, disk: disk, inventory: inventory),
+            SiftView(model: model, disk: disk, revision: inventory.revision),
             size: CGSize(width: 900, height: 620),
             named: "22-sift"
         )

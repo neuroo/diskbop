@@ -21,7 +21,7 @@ extension ScreenshotTests {
         })
         model.tab = .map
         try await renderBoth(
-            MapView(model: model, disk: disk, inventory: inventory, selection: Int32(node)),
+            MapView(model: model, disk: disk, revision: inventory.revision, selection: Int32(node)),
             size: CGSize(width: 940, height: 628),
             named: "40-map-selection"
         )

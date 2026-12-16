@@ -6,47 +6,55 @@
 import SwiftUI
 import DiskBopCore
 
-/// Pin an action to what was on screen at the time the menu opened. A row
-/// number alone is not stable across a live refresh, navigation or remount.
+/// SwiftUI can retain menu actions after dismissal. Resolve a node only in
+/// the same revision and access scope, without retaining its index.
 @MainActor
 struct ItemActions {
-    let model: AppModel
-    let disk: Disk
-    let inventory: Inventory
-    let node: Int32
+    private let model: AppModel
+    private let disk: Disk
+    private let revision: UInt64
+    private let node: Int32
     private let scope: UUID
     private let route: AppModel.Route
 
     init(_ model: AppModel, _ disk: Disk, _ inventory: Inventory, _ node: Int32) {
         self.model = model
         self.disk = disk
-        self.inventory = inventory
+        revision = inventory.revision
         self.node = node
         scope = disk.scopeID
         route = model.route
     }
 
-    var current: Bool {
-        guard disk.scopeID == scope, disk.inventory?.revision == inventory.revision,
+    private var inventory: Inventory? {
+        guard disk.scopeID == scope, let inventory = disk.inventory(at: revision),
               model.route == route, !disk.isEjecting, node > 0, Int(node) < inventory.count,
-              !inventory.flags(of: Int(node)).contains(.removed) else { return false }
-        if case .disk = route { return model.selectedDisk === disk }
-        return model.disks.contains { $0 === disk }
+              !inventory.flags(of: Int(node)).contains(.removed) else { return nil }
+        if case .disk = route { return model.selectedDisk === disk ? inventory : nil }
+        return model.disks.contains { $0 === disk } ? inventory : nil
     }
 
     private var skipped: Bool {
+        guard let inventory else { return false }
         let flags = inventory.flags(of: Int(node))
         return flags.contains(.unreadable) && flags.contains(.directory)
             && flags.isDisjoint(with: [.package, .insidePackage])
     }
+
     var canOpen: Bool {
-        current && (InventoryQuery.isNavigable(node, in: inventory) || (canReveal && skipped))
+        guard let inventory else { return false }
+        return InventoryQuery.isNavigable(node, in: inventory) || (canReveal && skipped)
     }
+
     var openTitle: String { skipped ? "Choose Folder…" : "Open Folder" }
-    var canReveal: Bool { current && !disk.isMap && disk.volume.isMounted && disk.includes(inventory) }
+
+    var canReveal: Bool {
+        guard let inventory else { return false }
+        return !disk.isMap && disk.volume.isMounted && disk.includes(inventory)
+    }
 
     var canMove: Bool {
-        guard current, disk.allowsFileChanges, !model.isTrashing, model.offloadRun == nil else {
+        guard let inventory, disk.allowsFileChanges, !model.isTrashing, model.offloadRun == nil else {
             return false
         }
         let target = inventory.reviewableNode(for: Int(node))
@@ -55,18 +63,19 @@ struct ItemActions {
     }
 
     var reviewTitle: String {
-        model.review.contains(node: node, in: inventory) ? "Remove from Review" : "Add to Review"
+        if let inventory, model.review.contains(node: node, in: inventory) { return "Remove from Review" }
+        return "Add to Review"
     }
 
     var trashTitle: String {
-        if current && inventory.reviewableNode(for: Int(node)) != Int(node) {
+        if let inventory, inventory.reviewableNode(for: Int(node)) != Int(node) {
             return "Move Enclosing Package to Trash…"
         }
         return "Move to Trash…"
     }
 
     func reveal() {
-        guard canReveal else { return }
+        guard canReveal, let inventory else { return }
         TrashService.reveal(inventory.path(of: Int(node)))
     }
 
@@ -78,7 +87,7 @@ struct ItemActions {
     }
 
     func toggleReview() {
-        guard canMove else { return }
+        guard canMove, let inventory else { return }
         if model.selectedDisk !== disk { model.open(disk: disk) }
         model.review.toggle(node: node, in: inventory)
     }
@@ -90,7 +99,7 @@ struct ItemActions {
     }
 
     func menu(showParent: Bool = false) -> NSMenu? {
-        guard current else { return nil }
+        guard let inventory else { return nil }
         let menu = NSMenu()
         if canOpen { menu.addItem(ActionItem(openTitle, "folder", open)) }
         if canReveal { menu.addItem(ActionItem("Show in Finder", "arrow.up.forward.app", reveal)) }

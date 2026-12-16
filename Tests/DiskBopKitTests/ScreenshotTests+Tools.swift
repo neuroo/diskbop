@@ -99,7 +99,7 @@ extension ScreenshotTests {
             named: "32-ai-compact"
         )
         try await renderBoth(
-            ToolStorageView(model: model, disk: disk, inventory: index, byType: true),
+            ToolStorageView(model: model, disk: disk, byType: true),
             size: CGSize(width: 825, height: 585),
             named: "36-ai-by-type"
         )

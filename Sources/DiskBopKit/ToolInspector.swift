@@ -259,6 +259,8 @@ struct ToolInspector: View {
 
     private func row(_ node: Int32) -> some View {
         let index = Int(node)
+        let path = inventory.path(of: index)
+        let actions = model.map { ItemActions($0, disk, inventory, node) }
         let navigable = InventoryQuery.isNavigable(node, in: inventory)
         let name = inventory.name(of: index)
         let date = inventory.modifiedDate(of: index)
@@ -290,7 +292,7 @@ struct ToolInspector: View {
             )
             if disk.volume.isMounted, disk.accessURL != nil,
                disk.inventory?.generation == inventory.generation {
-                Button { TrashService.reveal(inventory.path(of: index)) } label: {
+                Button { TrashService.reveal(path) } label: {
                     Image(systemName: "arrow.up.forward.app")
                 }
                 .buttonStyle(.plain).foregroundStyle(Palette.inkSoft)
@@ -298,15 +300,13 @@ struct ToolInspector: View {
             }
         }
         .padding(.vertical, 9)
-        .contextMenu {
-            if let model, let onMove {
-                ItemCommands(
-                    actions: ItemActions(model, disk, inventory, node), showsOpen: false, onMove: onMove
-                )
+        .contextMenu { [onMove] in
+            if let actions, let onMove {
+                ItemCommands(actions: actions, showsOpen: false, onMove: onMove)
             }
             Button("Copy path") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(inventory.path(of: index), forType: .string)
+                NSPasteboard.general.setString(path, forType: .string)
             }
         }
     }

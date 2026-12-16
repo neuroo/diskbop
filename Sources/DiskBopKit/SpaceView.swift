@@ -28,7 +28,7 @@ struct SpaceView: View {
         let board = cache.board(for: request) ?? (loaded?.key == request.key ? loaded : nil)
         Group {
             if let board {
-                SpaceContent(model: model, disk: disk, inventory: inventory, board: board)
+                SpaceContent(model: model, disk: disk, revision: inventory.revision, board: board)
             } else {
                 ProgressView("Preparing folders…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     .task(id: request.key) {
@@ -49,7 +49,7 @@ struct SpaceView: View {
 private struct SpaceContent: View {
     let model: AppModel
     let disk: Disk
-    let inventory: Inventory
+    let revision: UInt64
     let board: SpaceBoard
 
     /// Where the keyboard is in the last column.
@@ -101,18 +101,19 @@ private struct SpaceContent: View {
         }
     }
 
-    private var current: Bool {
-        guard model.selectedDisk === disk,
-              disk.inventory?.revision == inventory.revision else { return false }
-        return board.key == SpaceRequest.key(
-            revision: inventory.revision,
+    private var inventory: Inventory? {
+        guard model.selectedDisk === disk, model.tab == .space,
+              let inventory = disk.inventory(at: revision) else { return nil }
+        let key = SpaceRequest.key(
+            revision: revision,
             scope: model.query.scope,
             minimumVisibleBytes: model.settings.minimumVisibleBytes,
             includeHidden: model.settings.showsHiddenFiles
         )
+        return board.key == key ? inventory : nil
     }
 
-    private var folderName: String {
+    private func folderName(in inventory: Inventory) -> String {
         let scope = Int(board.columns.last?.id ?? 0)
         guard scope > 0, scope < inventory.count else { return inventory.root.lastPathComponent }
         return inventory.name(of: scope)
@@ -122,18 +123,20 @@ private struct SpaceContent: View {
     /// view comes to, and what share of the disk that is. The breadcrumbs
     /// above already say where it is, so repeating the name here would be
     /// furniture.
-    private var heavyFiles: some View {
-        HeavyFiles(
-            model: model,
-            disk: disk,
-            inventory: inventory,
-            rows: board.heavy,
-            location: board.key,
-            isCurrent: { current },
-            title: "Largest files in \(folderName)",
-            summary: summary,
-            emptyNote: "No files here match your visibility settings."
-        )
+    @ViewBuilder private var heavyFiles: some View {
+        if let inventory {
+            HeavyFiles(
+                model: model,
+                disk: disk,
+                inventory: inventory,
+                rows: board.heavy,
+                location: board.key,
+                isCurrent: { self.inventory != nil },
+                title: "Largest files in \(folderName(in: inventory))",
+                summary: summary,
+                emptyNote: "No files here match your visibility settings."
+            )
+        }
     }
 
     private var summary: String {
@@ -167,16 +170,16 @@ private struct SpaceContent: View {
 
     private var headline: String {
         let scope = Int(board.columns.last?.id ?? 0)
-        guard scope >= 0, scope < inventory.count else { return "" }
+        guard let inventory, scope >= 0, scope < inventory.count else { return "" }
         let here = ByteText.short(inventory.allocatedSize[scope])
         guard scope > 0 else { return "\(here) indexed" }
         let whole = inventory.allocatedSize[0]
         if whole == 0 || inventory.stoppedEarly || inventory.flags(of: 0).contains(.incompleteSubtree) {
-            return "\(folderName)  ·  \(here) indexed"
+            return "\(folderName(in: inventory))  ·  \(here) indexed"
         }
         let share = Double(inventory.allocatedSize[scope]) / Double(whole)
         let percent = share.formatted(.percent.precision(.fractionLength(0)))
-        return "\(folderName)  ·  \(here)  ·  \(percent) of indexed space"
+        return "\(folderName(in: inventory))  ·  \(here)  ·  \(percent) of indexed space"
     }
 
     private func trail(width: CGFloat = Self.columnWidth) -> some View {
@@ -189,12 +192,12 @@ private struct SpaceContent: View {
                         let isLast = column.id == board.columns.last?.id
                         SpaceColumnView(
                             column: column,
-                            revision: inventory.revision,
+                            revision: revision,
                             isLast: isLast,
                             width: width,
                             focused: isLast ? focused : nil,
                             onOpen: { open($0) },
-                            actions: { current ? ItemActions(model, disk, inventory, $0) : nil }
+                            actions: { node in inventory.map { ItemActions(model, disk, $0, node) } }
                         )
                         .frame(width: visible ? width : 0, alignment: .leading)
                         .clipped()
@@ -231,7 +234,7 @@ private struct SpaceContent: View {
         .focusEffectDisabled()
         .onKeyPress(.delete, action: moveFocusedToTrash)
         .onKeyPress(.leftArrow) {
-            guard current else { return .ignored }
+            guard inventory != nil else { return .ignored }
             model.goUp()
             return .handled
         }
@@ -242,13 +245,13 @@ private struct SpaceContent: View {
     }
 
     private func open(_ node: Int32) {
-        guard current else { return }
+        guard inventory != nil else { return }
         if !trailHasFocus { trailHasFocus = true }
         model.open(folder: node)
     }
 
     private func moveFocusedToTrash() -> KeyPress.Result {
-        guard current, let focused,
+        guard let inventory, let focused,
               board.columns.last?.rows.contains(where: { $0.node == focused }) == true else {
             return .ignored
         }
@@ -265,7 +268,7 @@ private struct SpaceContent: View {
 
     private func moveFocus(by delta: Int) {
         let rows = board.columns.last?.rows ?? []
-        guard !rows.isEmpty else { return }
+        guard inventory != nil, !rows.isEmpty else { return }
         guard let focused, let at = rows.firstIndex(where: { $0.node == focused }) else {
             self.focused = rows.first?.node
             return

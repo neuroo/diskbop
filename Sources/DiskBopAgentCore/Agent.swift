@@ -102,7 +102,7 @@ public final class Agent {
 
     /// Release revoked bookmarks immediately, even while large reads are paused.
     private func readRecords() {
-        recordsReadAt = modificationDate(of: paths.disksFile)
+        recordsReadAt = AppSupport.modificationDate(of: paths.disksFile)
         let records = DiskRecord.read(from: paths.disksFile)
             .filter(\.isKeptCurrentInBackground)
         let wanted = Dictionary(records.map { ($0.identity, $0) }, uniquingKeysWith: { first, _ in first })
@@ -143,9 +143,9 @@ public final class Agent {
     /// The app performs a disk's first scan. The helper needs an existing index.
     private func take(up record: DiskRecord) async -> WatchedDisk? {
         let file = paths.indexFile(for: record.identity)
-        guard let written = modificationDate(of: file),
+        guard let written = AppSupport.modificationDate(of: file),
               let inventory = await AgentWork.loadIndex(from: file),
-              !Task.isCancelled, written == modificationDate(of: file) else { return nil }
+              !Task.isCancelled, written == AppSupport.modificationDate(of: file) else { return nil }
         guard let disk = WatchedDisk(record: record, indexFile: file, inventory: inventory) else {
             return nil
         }
@@ -175,7 +175,7 @@ public final class Agent {
 
     func ownFolderChanged(_ changes: FileChanges) {
         if changes.needsFullReconciliation || changes.directories.contains(paths.ownPath),
-           modificationDate(of: paths.disksFile) != recordsReadAt {
+           AppSupport.modificationDate(of: paths.disksFile) != recordsReadAt {
             let previous = disks.count
             readRecords()
             if disks.isEmpty, pendingRecords.isEmpty {
@@ -205,11 +205,11 @@ public final class Agent {
     private func adoptForeignIndexes() async {
         for disk in disks.values {
             guard !Task.isCancelled else { return }
-            guard let written = modificationDate(of: disk.indexFile),
+            guard let written = AppSupport.modificationDate(of: disk.indexFile),
                   let ours = disk.indexWrittenAt, written > ours,
                   let inventory = await AgentWork.loadIndex(from: disk.indexFile),
                   !Task.isCancelled, disks[disk.identity] === disk,
-                  written == modificationDate(of: disk.indexFile),
+                  written == AppSupport.modificationDate(of: disk.indexFile),
                   inventory.root.standardizedFileURL.path == disk.root.standardizedFileURL.path,
                   disk.indexWrittenAt == ours else { continue }
             disk.token?.cancel()
@@ -247,9 +247,5 @@ public final class Agent {
             return
         }
         finish()
-    }
-
-    func modificationDate(of url: URL) -> Date? {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
 }

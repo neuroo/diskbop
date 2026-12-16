@@ -210,10 +210,10 @@ extension Agent {
         let revision = disk.inventory.revision
         guard let pending = await AgentWork.prepareIndex(disk.inventory, to: disk.indexFile),
               disks[disk.identity] === disk, revision == disk.inventory.revision,
-              disk.indexWrittenAt == modificationDate(of: disk.indexFile),
+              disk.indexWrittenAt == AppSupport.modificationDate(of: disk.indexFile),
               (try? pending.commit()) != nil else { return }
         disk.indexSavedAt = Date()
-        disk.indexWrittenAt = modificationDate(of: disk.indexFile) ?? Date()
+        disk.indexWrittenAt = AppSupport.modificationDate(of: disk.indexFile) ?? Date()
         noteIndexWrite()
         // Free space is read here rather than on a clock: the disk has just
         // been written to, so it is awake and the answer is worth having.

@@ -132,6 +132,20 @@ struct AgentLoopTests {
 
     // MARK: - Keeping it current
 
+    @Test("The helper notices atomic replacements without waiting for a run loop")
+    func replacementDate() throws {
+        let scene = try scene("replacement-date")
+        defer { scene.fixture.remove() }
+        let file = scene.paths.disksFile
+        let old = Date(timeIntervalSinceReferenceDate: 700_000_000)
+        try write([], to: scene)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
+        #expect(AppSupport.modificationDate(of: file) == old)
+        try write([], to: scene)
+        let replaced = try #require(AppSupport.modificationDate(of: file))
+        #expect(replaced > old)
+    }
+
     @Test("a file appearing in the tree reaches the index on disk and the status file")
     func aChangeReachesTheIndexOnDisk() async throws {
         var scene = try scene("refresh")
@@ -146,6 +160,7 @@ struct AgentLoopTests {
         defer { agent.stop() }
         #expect(await agent.start() == .running)
         #expect(entryCount(in: scene, for: identity) == before.count)
+        let original = try #require(agent.disks[identity]?.indexWrittenAt)
 
         try scene.fixture.file("footage/two.bin", bytes: 8192)
 
@@ -153,8 +168,11 @@ struct AgentLoopTests {
             entryCount(in: scene, for: identity) == before.count + 1
         }
 
-        // Not just the count: the file itself, read back from the index the
-        // app would open on its next launch.
+        // The open app checks this timestamp before reading the replacement.
+        let status = try #require(AgentStatus.read(from: scene.paths.statusFile))
+        let stamp = try #require(status.entry(for: identity)?.indexWrittenAt)
+        #expect(stamp > original)
+        #expect(stamp == AppSupport.modificationDate(of: scene.indexFile(identity)))
         let written = try InventorySnapshot.read(from: scene.indexFile(identity))
         let names = (0..<written.count).map { written.name(of: $0) }
         #expect(names.contains("two.bin"))
@@ -289,7 +307,7 @@ extension AgentLoopTests {
         let saved = try #require(records.first { $0.identity == identity })
         let index = try InventorySnapshot.read(from: file)
         let disk = try #require(WatchedDisk(record: saved, indexFile: file, inventory: index))
-        disk.indexWrittenAt = agent.modificationDate(of: file)
+        disk.indexWrittenAt = AppSupport.modificationDate(of: file)
         agent.disks[identity] = disk
         return disk
     }
@@ -418,7 +436,7 @@ extension AgentLoopTests {
         await task.value
         #expect(disk.inventory.count == latest.count)
         #expect(disk.inventory.generation != original)
-        #expect(disk.indexWrittenAt == agent.modificationDate(of: disk.indexFile))
+        #expect(disk.indexWrittenAt == AppSupport.modificationDate(of: disk.indexFile))
         let last = latest.rootPath + "/work/latest"
         #expect(ChildIndex(disk.inventory).node(for: last, in: disk.inventory) != nil)
         #expect(agent.indexReload.task == nil)

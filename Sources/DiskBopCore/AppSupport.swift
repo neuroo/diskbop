@@ -88,6 +88,16 @@ public enum AppSupport {
         directory()?.appending(path: "disks.json")
     }
 
+    /// Both processes replace files atomically. A long-lived URL can still
+    /// cache the previous file's date after the replacement has been committed.
+    package static func modificationDate(of url: URL) -> Date? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        let time = info.st_mtimespec
+        let seconds = TimeInterval(time.tv_sec) - Date.timeIntervalBetween1970AndReferenceDate
+        return Date(timeIntervalSinceReferenceDate: seconds + TimeInterval(time.tv_nsec) / 1e9)
+    }
+
     /// Where a copy that was interrupted is noted down, so its part files can
     /// be swept the next time that disk turns up.
     ///

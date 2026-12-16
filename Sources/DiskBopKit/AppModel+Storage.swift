@@ -265,13 +265,14 @@ extension AppModel {
             guard !disk.volume.isTemporaryImage else { continue }
             let scope = disk.scopeID
             let mounted = disk.volume.isMounted
+            // Read the date first so an in-flight load cannot claim a newer
+            // helper update that arrived after it opened the old file.
             guard mounted ? disk.accessURL != nil : settings.keepsIndexesForDisconnectedDisks,
                   let url = AppSupport.indexFile(for: disk.identity.rawValue),
+                  let written = AppSupport.modificationDate(of: url),
                   let inventory = await ScanService.loadIndex(from: url),
                   !mounted || disk.includes(inventory) else { continue }
-            let written = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate
-            async let baseline = ScanService.snapshot(of: inventory, at: written ?? Date())
+            async let baseline = ScanService.snapshot(of: inventory, at: written)
             let children = await ScanService.childIndex(of: inventory)
             let snapshot = await baseline
             guard !Task.isCancelled, disk.inventory == nil, !disk.volume.isEncrypted, disk.scopeID == scope,
@@ -284,7 +285,7 @@ extension AppModel {
             disk.loadedAt = written
             disk.lastSavedRevision = inventory.revision
             disk.stoppedAtEntryLimit = inventory.stoppedEarly
-            disk.filesUpdatedAt = written ?? disk.filesUpdatedAt
+            disk.filesUpdatedAt = written
             if selectedDisk === disk { runQuery() }
             await loadMediaTable(for: disk)
         }

@@ -2,14 +2,6 @@
 //  AgentLoopTests.swift
 //  DiskBopAgentCoreTests
 //
-//  The agent's loop, driven in this process against a fixture tree.
-//
-//  This is the part of DiskBop that runs for hours with nobody looking at it,
-//  which is exactly why it cannot be the part nobody checks. Everything here
-//  is built from a `FixtureTree`, a `disks.json` written by the test and an
-//  index the test scans for itself; nothing reads or writes the folder
-//  belonging to whoever is running the suite.
-//
 
 import Foundation
 import Testing
@@ -21,115 +13,7 @@ import DiskBopFixtures
 @Suite("Agent loop", .serialized)
 struct AgentLoopTests {
 
-    // MARK: - Building one
-
-    /// A fixture tree, and DiskBop's folder placed *inside* it.
-    ///
-    /// Inside on purpose. That is the arrangement the whole design turns on:
-    /// somebody authorises their home folder, the container sits within it, so
-    /// everything the agent writes lands in the scope it is watching and comes
-    /// straight back as a change. A test of the guard against that has to be
-    /// built the same way round, or it is testing nothing.
-    private struct Scene {
-        var fixture: FixtureTree
-        var root: URL
-        var paths: AgentPaths
-
-        func indexFile(_ identity: VolumeIdentity) -> URL { paths.indexFile(for: identity) }
-    }
-
-    /// FSEvents reports the path with every symlink resolved, and the
-    /// temporary directory is reached through one — `/var` is a link to
-    /// `/private/var`. Scanning `/var/…` and being told about `/private/var/…`
-    /// puts every comparison in the agent against a spelling it never sees, so
-    /// the test canonicalises first. Nothing in the product needs this: a real
-    /// home folder is `/Users/…` with no link in it.
-    private func canonical(_ url: URL) -> URL {
-        guard let resolved = realpath(url.path(percentEncoded: false), nil) else { return url }
-        defer { free(resolved) }
-        return URL(filePath: String(cString: resolved), directoryHint: .isDirectory)
-    }
-
-    private func scene(_ name: String) throws -> Scene {
-        let fixture = try FixtureTree(name: "agent-\(name)")
-        let root = canonical(fixture.root)
-        let folder = root
-            .appending(path: "home/Library/Application Support/DiskBop", directoryHint: .isDirectory)
-        let paths = AgentPaths(folder: folder)
-        paths.create()
-        return Scene(fixture: fixture, root: root, paths: paths)
-    }
-
-    private func record(
-        _ scene: Scene,
-        identity: VolumeIdentity,
-        encrypted: Bool = false,
-        watching: Bool = true
-    ) throws -> DiskRecord {
-        DiskRecord(
-            identity: identity,
-            name: "Fixture",
-            subtitle: "External SSD",
-            mediaKind: .solidState,
-            isEncrypted: encrypted,
-            capacity: nil,
-            lastSeen: Date(),
-            filesUpdatedAt: Date(),
-            isWatching: watching,
-            // A plain bookmark: a security-scoped one belongs to a code
-            // signature, and a test bundle does not share the agent's.
-            bookmark: try scene.root.bookmarkData(
-                options: [], includingResourceValuesForKeys: nil, relativeTo: nil
-            ),
-            offloadBookmark: nil,
-            note: nil,
-            allowances: nil
-        )
-    }
-
-    private func write(_ records: [DiskRecord], to scene: Scene) throws {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(records).write(to: scene.paths.disksFile, options: .atomic)
-    }
-
-    /// The index the app would have left behind after its first scan.
-    @discardableResult
-    private func writeIndex(for identity: VolumeIdentity, in scene: Scene) throws -> Inventory {
-        guard case .success(let result) = Scan.forWatching(root: scene.root) else {
-            Issue.record("the fixture tree could not be scanned")
-            throw CancellationError()
-        }
-        try InventorySnapshot.write(result.inventory, to: scene.indexFile(identity))
-        return result.inventory
-    }
-
-    /// Waits for something the agent does on its own.
-    ///
-    /// It is not this test's business how long that takes: FSEvents coalesces
-    /// for a second before it wakes anybody, and the debounce runs after that.
-    /// So the condition is polled and the deadline is a failure, never a
-    /// sleep somebody guessed at.
-    private func until(
-        _ what: String,
-        within seconds: Double = 12,
-        _ condition: @MainActor () throws -> Bool
-    ) async throws {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            if try condition() { return }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        Issue.record("timed out waiting for \(what)")
-        throw CancellationError()
-    }
-
-    private func entryCount(in scene: Scene, for identity: VolumeIdentity) -> Int? {
-        AgentStatus.read(from: scene.paths.statusFile)?.entry(for: identity)?.entryCount
-    }
-
-    // MARK: - What it takes up
+    // MARK: - Startup
 
     @Test("it takes up a watched disk that has an index")
     func takesUpADiskWithAnIndex() async throws {
@@ -177,7 +61,8 @@ struct AgentLoopTests {
         }
         saved.maximumEntries = 1_000_000
         try write([saved], to: scene)
-        await agent.adopt()
+        agent.ownFolderChanged(.init(directories: [scene.paths.ownPath], needsFullReconciliation: false))
+        await agent.indexReload.task?.value
         #expect(agent.disks[identity]?.scanOptions.maximumEntries == 1_000_000)
     }
 
@@ -276,7 +161,7 @@ struct AgentLoopTests {
         #expect(agent.refreshCount >= 1)
     }
 
-    // MARK: - The one that matters
+    // MARK: - Feedback loops
 
     @Test("the agent's own write of the index does not start another refresh")
     func itsOwnWriteIsNotNews() async throws {
@@ -333,7 +218,7 @@ struct AgentLoopTests {
         #expect(entryCount(in: scene, for: identity) == before.count + 1)
     }
 
-    // MARK: - Only one of them
+    // MARK: - Agent lifetime
 
     @Test("the lock is refused while it runs and granted once it stops")
     func theLockIsHeldForTheLoopsLifetime() async throws {
@@ -502,5 +387,62 @@ extension AgentLoopTests {
         disk.refreshPacing.finishedScan(entries: 5_000_000, started: earlier, now: earlier)
         agent.memoryPressureChanged(.normal)
         try await checkReplacement(in: disk, agent: agent)
+    }
+
+    @Test("The helper loads only the latest replacement after a memory warning")
+    func deferredReplacement() async throws {
+        var scene = try scene("reload")
+        defer { scene.fixture.remove() }
+        try scene.fixture.file("work/before", bytes: 64)
+        let identity = VolumeIdentity(uuid: "fixture-reload")
+        try writeIndex(for: identity, in: scene)
+        try write([record(scene, identity: identity)], to: scene)
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        let disk = try controlledDisk(identity, in: scene, agent: agent)
+        let original = disk.inventory.generation
+        let changes = FileChanges(directories: [scene.paths.indexes.path], needsFullReconciliation: false)
+        agent.memoryPressureChanged(.warning)
+        try scene.fixture.file("work/after", bytes: 128)
+        try writeIndex(for: identity, in: scene)
+        agent.ownFolderChanged(changes)
+        try scene.fixture.file("work/latest", bytes: 256)
+        let latest = try writeIndex(for: identity, in: scene)
+        for _ in 0..<32 { agent.ownFolderChanged(changes) }
+        #expect(agent.indexReload.task == nil)
+        #expect(disk.inventory.generation == original)
+        agent.memoryPressureChanged(.normal)
+        let task = try #require(agent.indexReload.task)
+        for _ in 0..<32 { agent.ownFolderChanged(changes) }
+        #expect(agent.indexReload.task == task)
+        await task.value
+        #expect(disk.inventory.count == latest.count)
+        #expect(disk.inventory.generation != original)
+        #expect(disk.indexWrittenAt == agent.modificationDate(of: disk.indexFile))
+        let last = latest.rootPath + "/work/latest"
+        #expect(ChildIndex(disk.inventory).node(for: last, in: disk.inventory) != nil)
+        #expect(agent.indexReload.task == nil)
+    }
+
+    @Test("Stopping a watch during pressure releases the disk before memory recovers")
+    func revokeDuringPressure() async throws {
+        let scene = try scene("revoke")
+        defer { scene.fixture.remove() }
+        let identity = VolumeIdentity(uuid: "fixture-revoke")
+        try writeIndex(for: identity, in: scene)
+        try write([record(scene, identity: identity)], to: scene)
+        let agent = Agent(paths: scene.paths)
+        defer { agent.stop() }
+        try #require(await agent.start() == .running)
+        let disk = try #require(agent.disks[identity])
+        agent.memoryPressureChanged(.critical)
+        try write([], to: scene)
+        agent.ownFolderChanged(.init(directories: [scene.paths.ownPath], needsFullReconciliation: false))
+        #expect(agent.disks.isEmpty)
+        #expect(disk.watcher == nil)
+        #expect(!AgentLock.isHeld(at: scene.paths.lockFile))
+        agent.memoryPressureChanged(.normal)
+        #expect(!agent.indexReload.isPending)
+        #expect(agent.indexReload.task == nil)
     }
 }

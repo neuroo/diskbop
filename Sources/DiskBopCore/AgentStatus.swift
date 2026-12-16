@@ -5,41 +5,20 @@
 
 import Foundation
 
-/// What the background agent has, as the app reads it.
-///
-/// Facts about indexes, and nothing else. Whether the agent is *running* is a
-/// separate question with a separate answer — `AgentLock`, which asks the
-/// kernel — because a file cannot say "I am still here" without something
-/// writing it on a clock, and a clock is a poll.
-///
-/// So this file is written when something changes and at no other time. A
-/// status file whose disk is gone, or whose agent stopped an hour ago, is not
-/// a lie: it says what the agent last knew, and the lock says whether there is
-/// still an agent.
+/// The agent writes this file only on changes. Use `AgentLock` to check liveness.
 public struct AgentStatus: Codable, Sendable, Equatable {
-
-    /// Bumped whenever a field changes shape. A file from another version is
-    /// discarded rather than reinterpreted, which means the app decides there
-    /// is nothing to read and does the work itself — the safe way round.
+    /// Bump for incompatible changes. The app ignores unknown schemas.
     public static let schemaVersion = 2
 
     public var version: Int
-    /// Whose it is. Not a liveness check — `AgentLock` is that — but the
-    /// number somebody needs when they are looking at Activity Monitor
-    /// wondering what this process is.
     public var pid: Int32
-    /// When this file was last written, which is when something last changed.
     public var writtenAt: Date
     public var disks: [DiskEntry]
 
-    /// One disk the agent is keeping current.
-    ///
-    /// An encrypted disk is never here. Its index is names in the clear and
-    /// never reaches a file, so there is nothing for a headless process to
-    /// keep current and nothing to say about it (rule 6).
+    /// Encrypted disks keep their indexes in memory and never appear here.
     public struct DiskEntry: Codable, Sendable, Equatable {
         public var identity: VolumeIdentity
-        /// When the agent last wrote this disk's index out.
+        /// Modification time of the index, including writes by the app.
         public var indexWrittenAt: Date?
         public var entryCount: Int
         public var capacity: CapacityReading?
@@ -54,6 +33,34 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             self.indexWrittenAt = indexWrittenAt
             self.entryCount = entryCount
             self.capacity = capacity
+        }
+
+        // The original ISO 8601 field drops fractions of a second. Keep it
+        // readable by older apps and preserve the exact Date for new ones.
+        private enum CodingKeys: String, CodingKey {
+            case identity, indexWrittenAt, indexReferenceSeconds, entryCount, capacity
+        }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            identity = try values.decode(VolumeIdentity.self, forKey: .identity)
+            if let seconds = try values.decodeIfPresent(TimeInterval.self, forKey: .indexReferenceSeconds) {
+                indexWrittenAt = Date(timeIntervalSinceReferenceDate: seconds)
+            } else {
+                indexWrittenAt = try values.decodeIfPresent(Date.self, forKey: .indexWrittenAt)
+            }
+            entryCount = try values.decode(Int.self, forKey: .entryCount)
+            capacity = try values.decodeIfPresent(CapacityReading.self, forKey: .capacity)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encode(identity, forKey: .identity)
+            try values.encodeIfPresent(indexWrittenAt, forKey: .indexWrittenAt)
+            try values.encodeIfPresent(indexWrittenAt?.timeIntervalSinceReferenceDate,
+                                       forKey: .indexReferenceSeconds)
+            try values.encode(entryCount, forKey: .entryCount)
+            try values.encodeIfPresent(capacity, forKey: .capacity)
         }
     }
 
@@ -73,10 +80,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         disks.first { $0.identity == identity }
     }
 
-    /// `nil` for a file that is missing, unreadable, truncated or written by a
-    /// version that packed these fields differently. All four mean the same
-    /// thing to the app — there is nothing here to read — so none of them is
-    /// an error to report.
+    /// A missing or unreadable status leaves the app in charge of its watchers.
     public static func read(from url: URL) -> Self? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
@@ -85,9 +89,6 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         return status.version == schemaVersion ? status : nil
     }
 
-    /// Written whole, so a reader never sees half a file. Set both date
-    /// strategies or every timestamp silently changes meaning between the two
-    /// processes.
     public func write(to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

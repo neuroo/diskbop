@@ -2,23 +2,12 @@
 //  AppModel+Watching.swift
 //  DiskBop
 //
-//  Keeping a disk's index current — the watcher, the debounce, and the two
-//  kinds of work that can be running on a disk — and moving about in it.
-//
-//  Both kinds follow the same rule, and it is the whole point of this file: a
-//  disk has one token, you claim it by cancelling whatever was there and
-//  putting yours in, and you may only write your result back if the token is
-//  still yours. Half-following that rule left a scan unable to finish and the
-//  disk stuck reading "Updating files…" until the app was relaunched.
-//
 
 import Foundation
 import DiskBopCore
 
 @MainActor
 extension AppModel {
-
-    // MARK: - Watching
 
     func setWatching(_ watching: Bool, for disk: Disk) {
         guard !disk.isMap, !disk.isEjecting, !disk.volume.isTemporaryImage else { return }
@@ -50,27 +39,26 @@ extension AppModel {
         saveRecords()
     }
 
-    /// Stops what is running and what is about to run. Cancelling the scan
-    /// without dropping the debounce left a refresh to fire a moment after the
-    /// user switched updates off, and rewrite the index they had just paused.
-    func stopFileUpdates(for disk: Disk) {
+    /// The agent can take over automatic updates during a user-requested scan.
+    func stopFileUpdates(for disk: Disk, preservingManualScan: Bool = false) {
         disk.replay?.cancel()
         disk.replay = nil
         disk.watchID = UUID()
-        disk.scanToken?.cancel()
-        disk.scanToken = nil
-        disk.isPassiveScan = false
-        disk.phase = nil
+        if !preservingManualScan || disk.isPassiveScan || !disk.pendingBatch.isEmpty {
+            disk.scanToken?.cancel()
+            disk.scanToken = nil
+            disk.isPassiveScan = false
+            disk.phase = nil
+            disk.pendingBatch = []
+            disk.waitingForMemory = false
+        }
         disk.wantsReconciliation = false
         disk.refreshPacing = IndexUpkeep.Pacing()
         disk.cancelIndexSave()
-        disk.waitingForMemory = false
-        disk.pendingBatch = []
         disk.watcher?.stop()
         disk.watcher = nil
         pendingChanges[disk.identity] = nil
-        refreshTasks[disk.identity]?.cancel()
-        refreshTasks[disk.identity] = nil
+        refreshTasks.removeValue(forKey: disk.identity)?.cancel()
     }
 
     func startWatching(_ disk: Disk) {
@@ -107,26 +95,13 @@ extension AppModel {
             queueReconciliation(for: disk)
             return
         }
-        // DiskBop's own writes are not news.
-        //
-        // The index for a large disk is hundreds of megabytes, it lives in the
-        // app's container, and the container is inside the home folder someone
-        // is most likely to have authorised. Saving it therefore lands inside
-        // the watched scope, comes back as a change, and triggers a refresh —
-        // which saves the index again. Left in, this rewrites a 273 MB file
-        // every few seconds, forever, and it is the one failure the watching
-        // design has to rule out by construction rather than by tuning.
+        // Saving an index inside a watched home folder must not trigger another save.
         let own = AppSupport.ownPath
         let paths = changes.directories.lazy.filter { !IndexUpkeep.isOwnWrite($0, under: own) }
         enqueue(paths, for: disk)
         if disk.scanToken == nil, disk.wantsReconciliation || pendingChanges[identity]?.isEmpty == false {
             scheduleRefresh(for: identity)
         }
-    }
-
-    /// Whether a changed path is something DiskBop itself wrote.
-    func isOurs(_ path: String) -> Bool {
-        IndexUpkeep.isOwnWrite(path, under: AppSupport.ownPath)
     }
 
     func queueReconciliation(for disk: Disk) {
@@ -255,73 +230,7 @@ extension AppModel {
         await refreshCapacity(of: disk)
     }
 
-    // MARK: - Keyboard
-
-    /// Moves the keyboard cursor. Landing on the first row from nothing is
-    /// what makes the arrow keys work the moment the list appears, without
-    /// anyone having to click a row first.
-    func moveFocus(by offset: Int) {
-        let nodes = results.nodes
-        guard !nodes.isEmpty else { return }
-        guard let current = focusedNode, let index = nodes.firstIndex(of: current) else {
-            focusedNode = offset > 0 ? nodes.first : nodes.last
-            return
-        }
-        focusedNode = nodes[min(max(index + offset, 0), nodes.count - 1)]
-    }
-
-    /// Return, or the right arrow: go into what the cursor is on.
-    func openFocused() {
-        guard let node = focusedNode else { return }
-        open(folder: node)
-    }
-
-    func toggleFocusedInReview() {
-        guard tab != .tools, let node = focusedNode, results.nodes.contains(node),
-              let inventory = selectedDisk?.inventory else { return }
-        review.toggle(node: node, in: inventory)
-    }
-
-    func trashFocused() {
-        guard tab != .tools, let node = focusedNode, results.nodes.contains(node) else { return }
-        requestTrash([node])
-    }
-
-    func goUp() {
-        guard trail.count > 1 else { return }
-        query.scope = trail[trail.count - 2]
-        runQuery()
-    }
-
-    var canGoUp: Bool { trail.count > 1 }
-
-    /// Opens the folder something used to be in. The file itself is gone; the
-    /// place it was is the useful thing left to offer.
-    func reveal(parentOf record: FileChange) {
-        guard let disk = selectedDisk, let inventory = disk.inventory else { return }
-        let index = childIndex(for: disk)
-        let parentPath = URL(filePath: record.path)
-            .deletingLastPathComponent()
-            .path(percentEncoded: false)
-        guard let node = index.node(for: parentPath, in: inventory) else { return }
-        tab = .files
-        open(folder: node)
-    }
-
-    /// Searching runs over everything below wherever you are, so the field
-    /// says where that is rather than always claiming the whole disk.
-    var searchPrompt: String {
-        guard let inventory = selectedDisk?.inventory, query.scope > 0 else {
-            return "Search this disk"
-        }
-        return "Search \(inventory.name(of: Int(query.scope)))"
-    }
-
-    /// Files what a refresh watched happen into the disk's week of testimony.
-    ///
-    /// Never for an encrypted disk: a change log is a list of file names, and
-    /// leaving one behind after the disk locks would defeat the point of
-    /// locking it.
+    /// Encrypted disks keep the change log in memory only.
     func record(_ changes: [FileChange], for disk: Disk) {
         disk.lastCheckedAt = Date()
         guard settings.keepsHistory, !changes.isEmpty else { return }
@@ -330,49 +239,9 @@ extension AppModel {
         HistoryWriter.append(changes, to: disk.changeLog, trimmed: trimmed, for: disk.identity)
     }
 
-    /// Puts us back in the folder we were in.
-    ///
-    /// A refresh normally only appends, so a node number survives it — but
-    /// compaction renumbers everything, and the folder may also have been
-    /// deleted while we were standing in it. Re-finding it by path covers all
-    /// three, and falling back to the root is the honest answer when the
-    /// folder is simply not there any more.
-    /// Re-finds where somebody was standing, by path.
-    ///
-    /// Node numbers do not survive a rescan and compaction renumbers
-    /// everything, so the folder somebody had open is looked up again by name.
-    /// Falling back to the root is the honest answer when it is simply gone.
-    ///
-    /// Used after a refresh and after adopting the agent's index, which had a
-    /// second copy of this that differed in one line — it kept the map it
-    /// built, and this one threw it away.
-    func restoreLocation(_ path: String?, in disk: Disk) {
-        guard query.scope != 0, let path, let inventory = disk.inventory else {
-            query.scope = 0
-            return
-        }
-        let index = childIndex(for: disk)
-        var remaining = path[...]
-        while !remaining.isEmpty {
-            if let node = index.node(for: String(remaining), in: inventory),
-               InventoryQuery.isNavigable(node, in: inventory) {
-                query.scope = node
-                return
-            }
-            guard let slash = remaining.lastIndex(of: "/") else { break }
-            remaining = remaining[..<slash]
-        }
-        query.scope = 0
-    }
-
-    func currentFolderPath(on disk: Disk) -> String? {
-        guard selectedDisk === disk, let index = disk.inventory, query.scope > 0,
-              Int(query.scope) < index.count else { return nil }
-        return index.path(of: Int(query.scope))
-    }
-
     // MARK: - Scanning
 
+    // Scans and refreshes share one token per disk. Only its owner can install results.
     private func claimScan(on disk: Disk, root: URL, passive: Bool) -> ScanToken {
         // A manual scan supersedes a queued retry. Leaving its sleeping task
         // registered would hold even normal changes until the old deadline.
@@ -459,10 +328,6 @@ extension AppModel {
     private func install(_ result: ScanResult, children: ChildIndex, on disk: Disk, passive: Bool) {
         disk.endScan(entries: result.inventory.count)
         let here = currentFolderPath(on: disk)
-        // A disk larger than the limit in Settings is indexed as far as
-        // the limit and said to be partial. Throwing it away instead left
-        // somebody with an empty window, no error, and a settings screen
-        // promising the scan would "stop and say so".
         disk.stoppedAtEntryLimit = result.reachedEntryLimit
         disk.inventory = result.inventory
         disk.childIndex = children

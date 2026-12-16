@@ -71,6 +71,7 @@ extension Agent {
 
     func memoryPressureChanged(_ level: MemoryMonitor.Level) {
         underMemoryPressure = level != .normal
+        indexReload.setPaused(underMemoryPressure)
         for disk in disks.values {
             if underMemoryPressure {
                 disk.refreshTask?.cancel()

@@ -20,18 +20,6 @@ struct AppModelTests {
     /// Settings and indexes go to a scratch home, never the real one.
     init() { ModelFixtures.useScratchHome() }
 
-    private func volume(_ name: String, at url: URL?, encrypted: Bool = false) -> DiscoveredVolume {
-        ModelFixtures.volume(name, at: url, encrypted: encrypted)
-    }
-
-    private func mountedDisk(at root: URL, name: String = "Audit") -> Disk {
-        ModelFixtures.mountedDisk(at: root, name: name)
-    }
-
-    private func showing(_ disk: Disk, in model: AppModel) {
-        ModelFixtures.showing(disk, in: model)
-    }
-
     // MARK: - Who owns the work
 
     @Test("work arriving while a scan runs waits for it instead of taking the disk")
@@ -41,7 +29,7 @@ struct AppModelTests {
         try fixture.file("a/one.bin", bytes: 4096)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root)
         model.adopt([disk])
         await model.scan(disk)
         try #require(disk.inventory != nil)
@@ -75,8 +63,8 @@ struct AppModelTests {
         try fixture.file("a/one.bin", bytes: 4096)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root)
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root)
+        ModelFixtures.showing(disk, in: model)
         await model.scan(disk)
         try #require(disk.inventory != nil)
 
@@ -111,7 +99,7 @@ struct AppModelTests {
         try fixture.grow(directories: 4, filesPerDirectory: 4, bytes: 512)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root)
         model.adopt([disk])
         await model.scan(disk)
 
@@ -132,7 +120,7 @@ struct AppModelTests {
         try fixture.file("a.bin", bytes: 1024)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit unmount")
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit unmount")
         disk.grant = FolderAccess.Grant(url: fixture.root)
         model.adopt([disk])
         await model.scan(disk)
@@ -140,7 +128,7 @@ struct AppModelTests {
         let token = ScanToken()
         disk.scanToken = token
         // The volume goes away; discovery no longer finds it.
-        disk.volume = volume("Audit unmount", at: nil)
+        disk.volume = ModelFixtures.volume("Audit unmount", at: nil)
         model.releaseForTesting(disk)
 
         #expect(token.isCancelled, "a scan was left walking a path that is gone")
@@ -155,7 +143,7 @@ struct AppModelTests {
 
     @Test("a disk that was being read when it was unplugged reads as disconnected")
     func unmountDuringScanIsNotBusy() throws {
-        let disk = Disk(volume: volume("Audit", at: nil))
+        let disk = Disk(volume: ModelFixtures.volume("Audit", at: nil))
         disk.phase = .reading(entries: 500, directory: "somewhere")
         // Reporting it busy would leave the window offering "Stop" for work
         // that is not running, and no way back.
@@ -170,7 +158,7 @@ struct AppModelTests {
         try fixture.file("a.bin", bytes: 1024)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit pause")
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit pause")
         model.adopt([disk])
         await model.scan(disk)
 
@@ -191,8 +179,8 @@ struct AppModelTests {
         try fixture.file("doomed.bin", bytes: 900_000)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit trash ask")
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit trash ask")
+        ModelFixtures.showing(disk, in: model)
         await model.scan(disk)
         model.settings.confirmsBeforeTrash = true
 
@@ -219,8 +207,8 @@ struct AppModelTests {
         try fixture.file("diskbop-test-direct.bin", bytes: 900_000)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit trash skip")
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit trash skip")
+        ModelFixtures.showing(disk, in: model)
         await model.scan(disk)
         model.trashDestination = ModelFixtures.trash(in: fixture.root)
         model.settings.confirmsBeforeTrash = false
@@ -250,8 +238,8 @@ struct AppModelTests {
         try fixture.file("tiny-two.bin", bytes: 40)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit floor")
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit floor")
+        ModelFixtures.showing(disk, in: model)
         model.settings.minimumVisibleBytes = 500 << 10
         await model.scan(disk)
 
@@ -266,44 +254,30 @@ struct AppModelTests {
         #expect(model.results.hiddenBelowFloor == 0)
     }
 
-    @Test("DiskBop's own writes are not news")
+    @Test("A saved index cannot trigger another refresh, but a neighboring folder can")
     func ownWritesAreIgnored() throws {
-        let model = AppModel(settings: .temporary())
         let own = try #require(AppSupport.ownPath)
+        #expect(!own.hasSuffix("/"))
+        let home = URL(filePath: own, directoryHint: .isDirectory)
+        let model = AppModel(settings: .temporary())
+        let disk = ModelFixtures.mountedDisk(at: home.deletingLastPathComponent())
+        model.adopt([disk])
+        defer { model.stop() }
 
-        // Saving the index lands inside the app's container, and the container
-        // is inside the home folder someone is most likely to have authorised.
-        // Treated as a change, it triggers a refresh, which saves the index
-        // again — which rewrote a 273 MB file every few seconds, forever.
-        // Two assertions, and the second is the one that matters.
-        //
-        // `ownPath` ended in a slash for the life of this app, because
-        // `path(percentEncoded:)` puts one on a URL built with `.isDirectory`.
-        // FSEvents never reports one, so nothing DiskBop wrote was ever
-        // recognised as its own and the loop above was running the whole time.
-        // The test that was here agreed with the bug: it built its paths by
-        // appending to `ownPath`, so "DiskBop//Indexes" matched a prefix of
-        // "DiskBop//" and passed either way.
-        #expect(!own.hasSuffix("/"), "an own path with a trailing slash matches nothing")
+        // FSEvents reports normalized paths without a directory's trailing slash.
+        let indexes = home.appending(path: "Indexes", directoryHint: .notDirectory)
+        let file = indexes.appending(path: "uuid-ABC.idx", directoryHint: .notDirectory)
+        let paths = [own, indexes.path(percentEncoded: false), file.path(percentEncoded: false)]
+        model.absorb(FileChanges(directories: paths, needsFullReconciliation: false), for: disk.identity)
+        #expect(!model.hasScheduledWorkForTesting(disk))
 
-        // So these are spelled through a URL, the way the filesystem and
-        // FSEvents spell them, rather than by gluing "/Indexes" onto the
-        // string under test. A URL normalises the double slash away, which is
-        // exactly what the old test did not do.
-        let folder = URL(filePath: own, directoryHint: .isDirectory)
-        let indexes = folder
-            .appending(path: "Indexes", directoryHint: .notDirectory)
-            .path(percentEncoded: false)
-        let indexFile = folder
-            .appending(path: "Indexes/uuid-ABC.idx", directoryHint: .notDirectory)
-            .path(percentEncoded: false)
-        #expect(model.isOurs(own))
-        #expect(model.isOurs(indexes))
-        #expect(model.isOurs(indexFile))
-
-        // And a folder that merely starts with the same characters is not ours.
-        #expect(!model.isOurs(own + "-elsewhere"))
-        #expect(!model.isOurs("/Users/someone/Movies"))
+        let sibling = own + "-elsewhere"
+        model.absorb(
+            FileChanges(directories: paths + [sibling], needsFullReconciliation: false),
+            for: disk.identity
+        )
+        #expect(model.pendingChanges[disk.identity] == [sibling])
+        #expect(model.refreshTasks[disk.identity] != nil)
     }
 
     @Test("an index is not rewritten on every change")
@@ -313,8 +287,8 @@ struct AppModelTests {
         try fixture.file("a.bin", bytes: 900_000)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit throttle")
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit throttle")
+        ModelFixtures.showing(disk, in: model)
         await model.scan(disk)
 
         // The scan's own result is written immediately; anything straight
@@ -338,8 +312,8 @@ struct AppModelTests {
         try fixture.file("Media/two.mov", bytes: 900_000)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit navigate")
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit navigate")
+        ModelFixtures.showing(disk, in: model)
         await model.scan(disk)
         let inventory = try #require(disk.inventory)
 
@@ -365,8 +339,8 @@ struct AppModelTests {
         try fixture.file("b.bin", bytes: 800_000)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit keys")
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit keys")
+        ModelFixtures.showing(disk, in: model)
         await model.scan(disk)
         let inventory = try #require(disk.inventory)
 
@@ -390,7 +364,7 @@ struct AppModelTests {
     @Test("a permission message survives another disk being plugged in")
     func failuresAreNotWipedByDiscovery() async throws {
         let model = AppModel(settings: .temporary())
-        let disk = Disk(volume: volume("Audit failure", at: URL(filePath: "/nowhere-at-all")))
+        let disk = Disk(volume: ModelFixtures.volume("Audit failure", at: URL(filePath: "/nowhere-at-all")))
         disk.accessURL = URL(filePath: "/nowhere-at-all")
         model.adopt([disk])
 
@@ -399,7 +373,7 @@ struct AppModelTests {
         #expect(!message.isEmpty)
 
         // Keep the failed mount present during the unrelated connection.
-        let other = volume("Other", at: URL(filePath: "/another-test-volume"))
+        let other = ModelFixtures.volume("Other", at: URL(filePath: "/another-test-volume"))
         await model.applyVolumes([disk.volume, other], readCapacity: false)
         #expect(model.disks.contains { $0 === disk })
         #expect(disk.failure == message)
@@ -424,8 +398,8 @@ struct AppModelTests {
         try fixture.file("small.bin", bytes: 900_000)
 
         let model = AppModel(settings: .temporary())
-        let disk = mountedDisk(at: fixture.root, name: "Audit filter")
-        showing(disk, in: model)
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Audit filter")
+        ModelFixtures.showing(disk, in: model)
         await model.scan(disk)
         #expect(model.results.nodes.count == 2)
 

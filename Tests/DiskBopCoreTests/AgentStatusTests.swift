@@ -61,6 +61,27 @@ struct AgentStatusTests {
         #expect(read.entry(for: VolumeIdentity(uuid: "elsewhere")) == nil)
     }
 
+    @Test("Precise index times round-trip and existing version 2 status files still load")
+    func indexPrecision() throws {
+        let folder = try scratch("precision")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "status.json")
+        let identity = VolumeIdentity(uuid: "studio")
+        let time = Date(timeIntervalSinceReferenceDate: 800_000_000.1234567)
+        try status(disks: [.init(identity: identity, indexWrittenAt: time)]).write(to: file)
+        #expect(AgentStatus.read(from: file)?.entry(for: identity)?.indexWrittenAt == time)
+
+        let original = try Data(contentsOf: file)
+        var object = try #require(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        var disks = try #require(object["disks"] as? [[String: Any]])
+        #expect(disks[0]["indexWrittenAt"] is String)
+        disks[0].removeValue(forKey: "indexReferenceSeconds")
+        object["disks"] = disks
+        try JSONSerialization.data(withJSONObject: object).write(to: file)
+        let legacy = try #require(AgentStatus.read(from: file)?.entry(for: identity))
+        #expect(legacy.indexWrittenAt == Date(timeIntervalSinceReferenceDate: 800_000_000))
+    }
+
     @Test("a missing status file is an absent agent, not a failure")
     func missingFileIsAbsence() throws {
         let folder = try scratch("missing")

@@ -157,4 +157,86 @@ extension AppModel {
         results = output.results
         if let focusedNode, !results.nodes.contains(focusedNode) { self.focusedNode = nil }
     }
+
+    // MARK: - Navigation
+
+    func moveFocus(by offset: Int) {
+        let nodes = results.nodes
+        guard !nodes.isEmpty else { return }
+        guard let current = focusedNode, let index = nodes.firstIndex(of: current) else {
+            focusedNode = offset > 0 ? nodes.first : nodes.last
+            return
+        }
+        focusedNode = nodes[min(max(index + offset, 0), nodes.count - 1)]
+    }
+
+    func openFocused() {
+        guard let node = focusedNode else { return }
+        open(folder: node)
+    }
+
+    func toggleFocusedInReview() {
+        guard tab != .tools, let node = focusedNode, results.nodes.contains(node),
+              let inventory = selectedDisk?.inventory else { return }
+        review.toggle(node: node, in: inventory)
+    }
+
+    func trashFocused() {
+        guard tab != .tools, let node = focusedNode, results.nodes.contains(node) else { return }
+        requestTrash([node])
+    }
+
+    func goUp() {
+        guard trail.count > 1 else { return }
+        query.scope = trail[trail.count - 2]
+        runQuery()
+    }
+
+    var canGoUp: Bool { trail.count > 1 }
+
+    /// Opens the folder something used to be in. The file itself is gone; the
+    /// place it was is the useful thing left to offer.
+    func reveal(parentOf record: FileChange) {
+        guard let disk = selectedDisk, let inventory = disk.inventory else { return }
+        let index = childIndex(for: disk)
+        let parentPath = URL(filePath: record.path)
+            .deletingLastPathComponent()
+            .path(percentEncoded: false)
+        guard let node = index.node(for: parentPath, in: inventory) else { return }
+        tab = .files
+        open(folder: node)
+    }
+
+    var searchPrompt: String {
+        guard let inventory = selectedDisk?.inventory, query.scope > 0 else {
+            return "Search this disk"
+        }
+        return "Search \(inventory.name(of: Int(query.scope)))"
+    }
+
+    /// Compaction and rescans can renumber nodes. Return to the deepest surviving folder.
+    func restoreLocation(_ path: String?, in disk: Disk) {
+        guard query.scope != 0, let path, let inventory = disk.inventory else {
+            query.scope = 0
+            return
+        }
+        let index = childIndex(for: disk)
+        var remaining = path[...]
+        while !remaining.isEmpty {
+            if let node = index.node(for: String(remaining), in: inventory),
+               InventoryQuery.isNavigable(node, in: inventory) {
+                query.scope = node
+                return
+            }
+            guard let slash = remaining.lastIndex(of: "/") else { break }
+            remaining = remaining[..<slash]
+        }
+        query.scope = 0
+    }
+
+    func currentFolderPath(on disk: Disk) -> String? {
+        guard selectedDisk === disk, let index = disk.inventory, query.scope > 0,
+              Int(query.scope) < index.count else { return nil }
+        return index.path(of: Int(query.scope))
+    }
 }

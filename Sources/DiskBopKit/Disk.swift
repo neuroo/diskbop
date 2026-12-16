@@ -112,6 +112,7 @@ final class Disk: Identifiable {
     @ObservationIgnored var watchID = UUID()
     @ObservationIgnored var pendingBatch: Set<String> = []
     @ObservationIgnored var lastSavedRevision: UInt64?
+    @ObservationIgnored var agentIndexDate: Date?
     @ObservationIgnored var scopeID = UUID()
     /// The index as it was loaded at launch, and when it was written.
     ///

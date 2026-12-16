@@ -6,28 +6,8 @@
 import DiskBopCore
 import Foundation
 
-/// Keeps watched disks' indexes current while DiskBop is closed.
-///
-/// The app is the only thing that decides what is watched; this reads that
-/// decision out of `disks.json` and does the upkeep. It has no window, no
-/// notifications and no opinions: it reads names, sizes and dates, writes the
-/// indexes the app will open next time, and says what it has in `status.json`
-/// so the app knows not to do the same work twice.
-///
-/// There is no timer here. Everything it does begins with an FSEvents
-/// notification — a watched disk changed, or the app rewrote `disks.json`.
-/// Whether it is running is answered by an exclusive `flock` it holds for its
-/// lifetime, which the kernel drops however the process ends, so nothing has
-/// to be written on a clock to keep saying so.
-///
-/// It lives in a library rather than in the executable so it can be driven
-/// from a test: this is the part of DiskBop that runs for hours with nobody
-/// looking at it, which makes it the part least able to afford being the part
-/// nobody checks. Deciding to end the process is deliberately not its job —
-/// `onFinished` is, and `main.swift` is what turns that into `exit`.
-///
-/// It opens no file's contents, moves nothing, deletes nothing, and writes
-/// nowhere but the folder it was handed.
+/// Watches the disks authorized in disks.json. The app reads status.json
+/// after checking the agent's lock. Neither side needs a heartbeat.
 @MainActor
 public final class Agent {
 
@@ -55,18 +35,15 @@ public final class Agent {
     /// When `disks.json` was last read, so an event about some other file in
     /// that folder costs one comparison rather than a decode.
     private var recordsReadAt: Date?
-    private var adoptions = 0
+    private var pendingRecords: [DiskRecord] = []
+    lazy var indexReload = IndexReload { [weak self] in
+        await self?.reloadFromApp()
+    }
 
     /// Called when there is nothing left to keep current. `main.swift` makes
     /// this `exit`; a test makes it a flag it can look at.
     public var onFinished: (@MainActor () -> Void)?
 
-    /// How much work has actually been done.
-    ///
-    /// Not diagnostics: these are what the test asserts *stop moving*. The
-    /// failure this process has to rule out is a refresh it causes itself,
-    /// which shows up as a number that keeps climbing while nothing is
-    /// happening — and waiting to see whether it climbs is not a test.
     private(set) var refreshCount = 0
     private(set) var indexWriteCount = 0
 
@@ -84,15 +61,14 @@ public final class Agent {
     @discardableResult
     public func start() async -> Outcome {
         paths.create()
-        // Another agent is already doing this. Two of them would walk the same
-        // trees and write over each other's indexes.
         guard let claim = AgentLock.Claim(at: paths.lockFile) else { return .alreadyRunning }
         self.claim = claim
         memoryMonitor = MemoryMonitor { [weak self] level in
             self?.memoryPressureChanged(level)
         }
 
-        await adopt()
+        readRecords()
+        await adoptPendingDisks()
         guard !disks.isEmpty else {
             stop()
             return .nothingToDo
@@ -102,16 +78,13 @@ public final class Agent {
         return .running
     }
 
-    /// Lets go of everything: the disks, the watchers, the status file and the
-    /// lock. After this the app is free to take the work back, which is
-    /// exactly what it should do.
-    ///
-    /// The status file goes because one that outlives its agent would tell the
-    /// app about indexes nobody is keeping current. The lock file stays: it is
-    /// unlocked the moment the claim goes, which already reads as "no agent",
-    /// and removing it would race whoever is opening it.
+    /// Keep the lock file in place. Removing it could race the next agent opening it.
     public func stop() {
         memoryMonitor = nil
+        indexReload.stop()
+        indexReload.setPaused(false)
+        pendingRecords.removeAll()
+        recordsReadAt = nil
         underMemoryPressure = false
         for disk in disks.values { disk.release() }
         disks.removeAll()
@@ -121,25 +94,15 @@ public final class Agent {
         claim = nil
     }
 
-    /// Nothing left to keep current.
-    ///
-    /// launchd brings the process back when the app changes what it watches —
-    /// that is what `WatchPaths` on the folder above is for — so stopping is
-    /// how an agent with no work costs nothing, rather than sitting in memory
-    /// waiting for a disk that may never arrive.
+    /// launchd starts the helper again when the app changes its watched disks.
     private func finish() {
         stop()
         onFinished?()
     }
 
-    /// Reads what the app watches and brings this process into line with it:
-    /// disks it has not got are taken up, disks the app no longer watches are
-    /// let go.
-    func adopt() async {
-        adoptions += 1
-        defer { adoptions -= 1 }
+    /// Release revoked bookmarks immediately, even while large reads are paused.
+    private func readRecords() {
         recordsReadAt = modificationDate(of: paths.disksFile)
-        let stamp = recordsReadAt
         let records = DiskRecord.read(from: paths.disksFile)
             .filter(\.isKeptCurrentInBackground)
         let wanted = Dictionary(records.map { ($0.identity, $0) }, uniquingKeysWith: { first, _ in first })
@@ -153,11 +116,17 @@ public final class Agent {
             disk.release()
             disks[identity] = nil
         }
-        for record in records where disks[record.identity] == nil {
+        pendingRecords = records.filter { disks[$0.identity] == nil }
+    }
+
+    private func adoptPendingDisks() async {
+        let stamp = recordsReadAt
+        for record in pendingRecords where disks[record.identity] == nil {
+            guard !Task.isCancelled, recordsReadAt == stamp else { return }
             guard let disk = await take(up: record) else { continue }
-            guard disks[record.identity] == nil, claim != nil, recordsReadAt == stamp else {
+            guard !Task.isCancelled, claim != nil, recordsReadAt == stamp else {
                 disk.release()
-                continue
+                return
             }
             disks[record.identity] = disk
             watch(disk)
@@ -168,18 +137,15 @@ public final class Agent {
                 catchUpWhileAway(disk)
             }
         }
+        if !Task.isCancelled, recordsReadAt == stamp { pendingRecords.removeAll() }
     }
 
-    /// Takes up one disk, or does not.
-    ///
-    /// No index means there is nothing to keep current. The first walk of a
-    /// disk is a real piece of work that somebody asked for and can watch
-    /// happen, so it belongs to the app; this process picks up where that left
-    /// off and never starts one of its own behind somebody's back.
+    /// The app performs a disk's first scan. The helper needs an existing index.
     private func take(up record: DiskRecord) async -> WatchedDisk? {
         let file = paths.indexFile(for: record.identity)
-        guard FileManager.default.fileExists(atPath: file.path(percentEncoded: false)),
-              let inventory = await AgentWork.loadIndex(from: file) else { return nil }
+        guard let written = modificationDate(of: file),
+              let inventory = await AgentWork.loadIndex(from: file),
+              !Task.isCancelled, written == modificationDate(of: file) else { return nil }
         guard let disk = WatchedDisk(record: record, indexFile: file, inventory: inventory) else {
             return nil
         }
@@ -187,66 +153,63 @@ public final class Agent {
             disk.release()
             return nil
         }
-        disk.indexWrittenAt = modificationDate(of: file)
+        disk.indexWrittenAt = written
         disk.readCapacity()
         return disk
     }
 
     // MARK: - Our own folder
 
-    /// The app rewrites `disks.json` whenever somebody starts or stops
-    /// watching a disk, and it rewrites an index whenever a scan it was asked
-    /// for finishes. Both land in this folder, and both are things this
-    /// process has to notice.
-    ///
-    /// It cannot rely on the disk watchers for this: the folder is only inside
-    /// a watched scope when somebody happened to authorise their home folder.
+    /// The app's container may be outside all watched disks.
     private func watchOwnFolder() {
         guard ownWatcher == nil else { return }
         ownWatcher = FileWatcher(
             paths: [paths.ownPath]
         ) { [weak self] changes in
-            Task { @MainActor [weak self] in await self?.ownFolderChanged(changes) }
+            Task { @MainActor [weak self] in
+                guard let self, self.ownWatcher != nil else { return }
+                self.ownFolderChanged(changes)
+            }
         }
     }
 
-    /// Recursive, so this hears about its own index writes as well. That is
-    /// not a loop: the comparisons below find nothing newer than what this
-    /// process just wrote, and it goes back to sleep.
-    func ownFolderChanged(_ changes: FileChanges) async {
-        // `disks.json` sits directly in the folder, so an event naming the
-        // folder itself is the only one that can be about it.
-        if changes.needsFullReconciliation || changes.directories.contains(paths.ownPath) {
-            await adoptIfRecordsChanged()
-            if disks.isEmpty, adoptions == 0 {
+    func ownFolderChanged(_ changes: FileChanges) {
+        if changes.needsFullReconciliation || changes.directories.contains(paths.ownPath),
+           modificationDate(of: paths.disksFile) != recordsReadAt {
+            let previous = disks.count
+            readRecords()
+            if disks.isEmpty, pendingRecords.isEmpty {
                 finish()
                 return
             }
+            if disks.count != previous { writeStatus() }
+        }
+        indexReload.request()
+    }
+
+    private func reloadFromApp() async {
+        if !pendingRecords.isEmpty {
+            let previous = disks.count
+            await adoptPendingDisks()
+            guard !Task.isCancelled else { return }
+            if disks.isEmpty, pendingRecords.isEmpty {
+                finish()
+                return
+            }
+            if disks.count != previous { writeStatus() }
         }
         await adoptForeignIndexes()
     }
 
-    private func adoptIfRecordsChanged() async {
-        guard modificationDate(of: paths.disksFile) != recordsReadAt else { return }
-        let before = Set(disks.keys)
-        await adopt()
-        guard Set(disks.keys) != before else { return }
-        writeStatus()
-    }
-
-    /// Somebody else wrote one of these indexes — the app, after a scan its
-    /// owner asked for and watched happen.
-    ///
-    /// Theirs is the newer answer and this process has to take it. Carrying on
-    /// from the index in memory would overwrite their scan the next time
-    /// anything changed, with a view of the disk from before it, and nothing
-    /// would say so.
-    func adoptForeignIndexes() async {
+    /// The app can replace a watched index with the result of a manual scan.
+    private func adoptForeignIndexes() async {
         for disk in disks.values {
+            guard !Task.isCancelled else { return }
             guard let written = modificationDate(of: disk.indexFile),
                   let ours = disk.indexWrittenAt, written > ours,
                   let inventory = await AgentWork.loadIndex(from: disk.indexFile),
-                  disks[disk.identity] === disk, written == modificationDate(of: disk.indexFile),
+                  !Task.isCancelled, disks[disk.identity] === disk,
+                  written == modificationDate(of: disk.indexFile),
                   inventory.root.standardizedFileURL.path == disk.root.standardizedFileURL.path,
                   disk.indexWrittenAt == ours else { continue }
             disk.token?.cancel()
@@ -255,9 +218,6 @@ public final class Agent {
             disk.saveTask = nil
             disk.saveDeferred = false
             disk.inventory = inventory
-            // Their numbering, not ours. `accounts(for:)` refuses a map from
-            // another index now, but the map is worthless either way and
-            // keeping it only invites the next person to trust it.
             disk.childIndex = nil
             disk.indexWrittenAt = written
             catchUpWhileAway(disk)
@@ -265,9 +225,6 @@ public final class Agent {
         }
     }
 
-    // MARK: - Saying so
-
-    /// Written when something has actually changed, and at no other time.
     func writeStatus() {
         let status = AgentStatus(
             pid: ProcessInfo.processInfo.processIdentifier,

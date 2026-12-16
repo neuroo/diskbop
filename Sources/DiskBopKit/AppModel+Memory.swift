@@ -22,6 +22,7 @@ extension AppModel {
 
     func memoryPressureChanged(_ level: MemoryMonitor.Level) {
         underMemoryPressure = level != .normal
+        agentReload.setPaused(underMemoryPressure)
         for disk in disks {
             let identity = disk.identity
             if !underMemoryPressure {

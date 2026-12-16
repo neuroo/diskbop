@@ -55,10 +55,10 @@ final class AppModel {
     // A sandboxed process's NSHomeDirectory can be the app container.
     // Use this only to recognize paths in a user-authorized inventory.
     var userHome = NSHomeDirectoryForUser(NSUserName()) ?? NSHomeDirectory()
-    /// What the background agent says it is doing, and whether it is alive.
-    /// See `AppModel+Agent.swift`: while it has a disk, the app does not
-    /// watch that disk itself.
     let agent: AgentBridge
+    @ObservationIgnored lazy var agentReload = IndexReload { [weak self] in
+        await self?.reloadAgentIndexes()
+    }
     /// The bytes `disks.json` was last written with.
     ///
     /// That file lives in the folder launchd watches, which is how a stopped

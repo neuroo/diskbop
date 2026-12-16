@@ -74,6 +74,16 @@ minute per disk, with a final save after a burst. If a scheduled save falls
 during a refresh or memory pressure, the app and helper wait to save the
 latest revision when work resumes.
 
+The app and the optional background helper each load one replacement index
+at a time. Notifications during a read trigger a check for newer data.
+The helper releases watches immediately when you revoke access, even if a
+memory warning has paused its index reads. The handoff tests cover repeated
+notifications, rapid writes, ejection, and changes to folder access.
+
+```bash
+swift test --no-parallel --filter 'AgentReloadTests|AgentLoopTests|AgentBridgeTests|AgentStatusTests'
+```
+
 To limit memory, choose **Settings → Scanning → Limits → Stop after** and
 rescan. Results can be partial. Under memory pressure the app pauses background
 file work and releases derived data. Critical pressure also stops running

@@ -2,11 +2,6 @@
 //  AgentBridgeTests.swift
 //  DiskBopKitTests
 //
-//  Who is keeping a disk current. Exactly one process at a time: two watchers
-//  on one tree do the work twice and write over each other's answers, and the
-//  failure is silent in both directions — nobody watching looks the same from
-//  the window as somebody watching.
-//
 
 import Foundation
 import Testing
@@ -18,15 +13,7 @@ import DiskBopFixtures
 @Suite("Agent bridge", .serialized)
 struct AgentBridgeTests {
 
-    /// Everything this suite writes goes to a scratch folder of its own. It
-    /// must never read the status of an agent actually running on the machine
-    /// the tests are on, or the answer depends on the developer's Mac.
-    init() {
-        let scratch = FileManager.default.temporaryDirectory
-            .appending(path: "diskbop-agent-tests", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        setenv("CFFIXED_USER_HOME", scratch.path(percentEncoded: false), 1)
-    }
+    init() { ModelFixtures.useScratchHome() }
 
     private func folder(_ name: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory
@@ -35,33 +22,8 @@ struct AgentBridgeTests {
         return url
     }
 
-    private func volume(_ name: String, at url: URL?, encrypted: Bool = false) -> DiscoveredVolume {
-        DiscoveredVolume(
-            identity: VolumeIdentity(uuid: name),
-            url: url,
-            name: name,
-            connection: .external,
-            mediaKind: .solidState,
-            format: "APFS",
-            isReadOnly: false,
-            isEncrypted: encrypted,
-            isRoot: false
-        )
-    }
-
-    private func mountedDisk(at root: URL, name: String) -> Disk {
-        let disk = Disk(volume: volume(name, at: root))
-        disk.accessURL = root
-        disk.isWatching = true
-        return disk
-    }
-
-    /// A bridge pointed at a scratch folder, with a status file already in it
-    /// and a real lock held for as long as the test wants an agent to exist.
-    ///
-    /// The lock is taken rather than faked because that is the thing being
-    /// relied on: `flock` is per open file description, so a claim held here
-    /// looks exactly like one held by a separate agent process.
+    /// The caller retains the claim through the last assertion. Optimized builds
+    /// can otherwise release the lock after its last use.
     private func bridge(
         in folder: URL,
         status: AgentStatus?,
@@ -83,7 +45,7 @@ struct AgentBridgeTests {
         return AppModel(settings: settings, agent: bridge)
     }
 
-    // MARK: - Is there one
+    // MARK: - Liveness
 
     @Test("a live status file is a live agent")
     func liveStatusIsALiveAgent() throws {
@@ -95,9 +57,6 @@ struct AgentBridgeTests {
             writtenAt: Date(),
             disks: [AgentStatus.DiskEntry(identity: identity, entryCount: 12)]
         ))
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
         defer { withExtendedLifetime(claim) {} }
 
         #expect(bridge.isAlive)
@@ -109,11 +68,7 @@ struct AgentBridgeTests {
     func noStatusFileIsNoAgent() throws {
         let scratch = try folder("absent")
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let (bridge, claim) = try bridge(in: scratch, status: nil, running: false)
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
-        defer { withExtendedLifetime(claim) {} }
+        let (bridge, _) = try bridge(in: scratch, status: nil, running: false)
         #expect(!bridge.isAlive)
         #expect(!bridge.isKeeping(VolumeIdentity(uuid: "Studio")))
         #expect(bridge.entry(for: VolumeIdentity(uuid: "Studio")) == nil)
@@ -124,18 +79,11 @@ struct AgentBridgeTests {
         let scratch = try folder("quiet")
         defer { try? FileManager.default.removeItem(at: scratch) }
         let identity = VolumeIdentity(uuid: "Studio")
-        // Written a day ago, because nothing on that disk has changed since.
-        // That is what a correct agent on a quiet disk looks like, and it is
-        // exactly what a heartbeat would have declared dead — which is why
-        // liveness is the lock and not the file.
         let (bridge, claim) = try bridge(in: scratch, status: AgentStatus(
             pid: 991,
             writtenAt: Date().addingTimeInterval(-86_400),
             disks: [AgentStatus.DiskEntry(identity: identity)]
         ))
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
         defer { withExtendedLifetime(claim) {} }
         #expect(bridge.isAlive)
         #expect(bridge.isKeeping(identity))
@@ -146,7 +94,7 @@ struct AgentBridgeTests {
         let scratch = try folder("dead")
         defer { try? FileManager.default.removeItem(at: scratch) }
         let identity = VolumeIdentity(uuid: "Studio")
-        let (bridge, claim) = try bridge(
+        let (bridge, _) = try bridge(
             in: scratch,
             status: AgentStatus(
                 pid: 991,
@@ -155,15 +103,11 @@ struct AgentBridgeTests {
             ),
             running: false
         )
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
-        defer { withExtendedLifetime(claim) {} }
         #expect(!bridge.isAlive)
         #expect(!bridge.isKeeping(identity))
     }
 
-    // MARK: - Getting out of its way
+    // MARK: - Watcher ownership
 
     @Test("the app starts no watcher on a disk the agent is keeping current")
     func theAppDefersToALiveAgent() throws {
@@ -173,15 +117,12 @@ struct AgentBridgeTests {
         let scratch = try folder("defers")
         defer { try? FileManager.default.removeItem(at: scratch) }
 
-        let disk = mountedDisk(at: fixture.root, name: "Deferred")
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Deferred")
         let (bridge, claim) = try bridge(in: scratch, status: AgentStatus(
             pid: 991,
             writtenAt: Date(),
             disks: [AgentStatus.DiskEntry(identity: disk.identity, entryCount: 4)]
         ))
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
         defer { withExtendedLifetime(claim) {} }
         let model = model(with: bridge)
         model.adopt([disk])
@@ -203,7 +144,7 @@ struct AgentBridgeTests {
         let scratch = try folder("takes-over")
         defer { try? FileManager.default.removeItem(at: scratch) }
 
-        let disk = mountedDisk(at: fixture.root, name: "Handed back")
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Handed back")
         let file = scratch.appending(path: "status.json")
         try AgentStatus(
             pid: 991,
@@ -222,9 +163,6 @@ struct AgentBridgeTests {
         #expect(disk.watcher == nil)
         #expect(claim != nil)
 
-        // The agent stops. The kernel drops its lock, which is the moment the
-        // app is free to take the disk back — the status file it leaves or
-        // does not leave has nothing to do with it.
         claim = nil
         model.agentChanged()
 
@@ -265,7 +203,7 @@ struct AgentBridgeTests {
         let scratch = try folder("unknown")
         defer { try? FileManager.default.removeItem(at: scratch) }
 
-        let disk = mountedDisk(at: fixture.root, name: "Brand new")
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Brand new")
         // Alive, and keeping a different disk current. This one has no index
         // yet, so the agent has nothing to keep — and if the app deferred
         // anyway, nobody would be watching it at all.
@@ -274,9 +212,6 @@ struct AgentBridgeTests {
             writtenAt: Date(),
             disks: [AgentStatus.DiskEntry(identity: VolumeIdentity(uuid: "Somewhere else"))]
         ))
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
         defer { withExtendedLifetime(claim) {} }
         let model = model(with: bridge)
         model.adopt([disk])
@@ -296,15 +231,12 @@ struct AgentBridgeTests {
         let scratch = try folder("setting-off")
         defer { try? FileManager.default.removeItem(at: scratch) }
 
-        let disk = mountedDisk(at: fixture.root, name: "Mine")
+        let disk = ModelFixtures.mountedDisk(at: fixture.root, name: "Mine")
         let (bridge, claim) = try bridge(in: scratch, status: AgentStatus(
             pid: 991,
             writtenAt: Date(),
             disks: [AgentStatus.DiskEntry(identity: disk.identity)]
         ))
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
         defer { withExtendedLifetime(claim) {} }
         let model = model(with: bridge, indexingWhileClosed: false)
         model.adopt([disk])
@@ -315,13 +247,13 @@ struct AgentBridgeTests {
         model.stopFileUpdates(for: disk)
     }
 
-    // MARK: - What the card says
+    // MARK: - Disk cards
 
     @Test("a disk the agent keeps says so on its card")
     func theCardSaysWhoIsKeepingIt() throws {
         let scratch = try folder("card")
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let disk = mountedDisk(at: scratch, name: "Studio")
+        let disk = ModelFixtures.mountedDisk(at: scratch, name: "Studio")
         disk.filesUpdatedAt = Date().addingTimeInterval(-3600)
 
         let (bridge, claim) = try bridge(in: scratch, status: AgentStatus(
@@ -331,19 +263,15 @@ struct AgentBridgeTests {
                 identity: disk.identity, indexWrittenAt: Date().addingTimeInterval(-30)
             )],
         ))
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
         defer { withExtendedLifetime(claim) {} }
         let model = model(with: bridge)
         model.adopt([disk])
 
         let line = try #require(model.filesFreshness(for: disk))
         #expect(line.contains("kept up to date in the background"))
-        // The agent's stamp, not the app's hour-old one.
         #expect(!line.contains("hour"))
 
-        disk.volume = volume("Studio", at: nil)
+        disk.volume = ModelFixtures.volume("Studio", at: nil)
         #expect(!model.isAgentKeeping(disk))
         #expect(model.filesFreshness(for: disk)?.contains("kept up to date") != true)
     }
@@ -352,14 +280,10 @@ struct AgentBridgeTests {
     func theCardIsUnchangedWithoutAnAgent() throws {
         let scratch = try folder("card-plain")
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let disk = Disk(volume: volume("Studio", at: nil))
+        let disk = Disk(volume: ModelFixtures.volume("Studio", at: nil))
         disk.filesUpdatedAt = Date().addingTimeInterval(-3600)
 
-        let (bridge, claim) = try bridge(in: scratch, status: nil, running: false)
-        // The claim is what makes an agent exist for this test, and it has to
-        // outlive the assertions — a release build is free to let go of it at
-        // its last use, which would end the agent halfway through.
-        defer { withExtendedLifetime(claim) {} }
+        let (bridge, _) = try bridge(in: scratch, status: nil, running: false)
         let model = model(with: bridge)
         model.adopt([disk])
         #expect(model.filesFreshness(for: disk) == disk.filesFreshness)

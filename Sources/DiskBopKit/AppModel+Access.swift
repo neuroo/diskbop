@@ -135,6 +135,7 @@ extension AppModel {
         if disk.volume.isEncrypted { disk.toolFolders = [:] }
         disk.childIndex = nil
         disk.lastSavedRevision = nil
+        disk.agentIndexDate = nil
         disk.filesUpdatedAt = nil
         disk.lastCheckedAt = nil
         disk.indexSavedAt = nil

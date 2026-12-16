@@ -29,9 +29,8 @@ actual size and enlarged.
 [![DiskBop’s menu bar symbol on light and dark backgrounds](../img/menu-bar/preview.png)](../img/menu-bar/preview.png)
 
 Open the [editable SVG](../img/menu-bar/DiskBopTemplate.svg) or the
-[template image set](../img/menu-bar/DiskBopTemplate.imageset). To see the
-artwork in context, open the [menu](../img/screenshots-v2/17-menu-weather-light.png)
-and [About window](../img/screenshots-v2/05-about-dark.png).
+[template image set](../img/menu-bar/DiskBopTemplate.imageset). See the
+[menu bar in use](screenshots.md#2-watch-free-space-from-the-menu-bar).
 
 ## Rebuild the assets
 

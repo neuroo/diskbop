@@ -15,7 +15,7 @@ Scripts/package.sh                            # .dmg and .zip
 Scripts/benchmark.sh [path]                   # the scanner and index numbers
 swift Scripts/make-icons.swift                # regenerate App/ assets from img/
 swift test --filter AgentLoopTests               # the agent's loop, driven in process
-DISKBOP_SCREENSHOTS=img/screenshots swift test --filter ScreenshotTests
+DISKBOP_SCREENSHOTS="$PWD/dist/screens" swift test --no-parallel --filter ScreenshotTests
 DISKBOP_BENCHMARK=1 swift test -c release --filter Throughput    # every budget
 DISKBOP_BENCHMARK=1 swift test -c release --filter BrowsingTests # what a click costs
 Scripts/verify-release.sh                     # what a release would publish

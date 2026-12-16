@@ -6,7 +6,7 @@
 //  be looked at without a Mac in front of it and the README's pictures cannot
 //  drift from the views that made them.
 //
-//      DISKBOP_SCREENSHOTS=img/screenshots swift test --filter Screenshots
+//      DISKBOP_SCREENSHOTS="$PWD/dist/screens" swift test --no-parallel --filter ScreenshotTests
 //
 //  Every screen is also rendered in both appearances, which is the cheapest
 //  way to catch a colour that was only ever defined for one of them.

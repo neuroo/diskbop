@@ -46,16 +46,17 @@ DISKBOP_VOLUME_TESTS=1 swift test --no-parallel --filter OffloadVolumeTests
 
 ## Screenshots
 
-The [gallery](screenshots.md) shows real SwiftUI and AppKit views with fictional
-disks. Tests host the views in a window, wait for layout and render both Mac
-appearances. Run in a logged-in macOS session.
+The [tour](screenshots.md) uses ten screenshots of real SwiftUI and AppKit
+views with fictional disks. Tests render the full set of views in both
+appearances. Run them in a logged-in macOS session.
 
 ```bash
 DISKBOP_SCREENSHOTS="$PWD/dist/screens" swift test --no-parallel --filter ScreenshotTests
 ```
 
-Check the results visually. Copy only the intended pairs to
-`img/screenshots-v2/` and update the gallery when adding a view. Keep real
+Keep the complete renders under `dist/screens/` or in the CI artifact.
+To update the tour, inspect the results and copy only the ten files listed
+in `img/screenshots-v2/`. The README reuses three of those images. Keep real
 filenames, paths and volume labels out of the samples.
 
 ## Performance

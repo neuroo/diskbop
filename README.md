@@ -5,20 +5,17 @@
 <p align="center"><strong>See what’s filling your Mac and external drives. Choose what to keep.</strong></p>
 <p align="center">
   <a href="#get-diskbop">Get DiskBop</a> ·
-  <a href="docs/screenshots.md">Screenshots</a> ·
+  <a href="docs/screenshots.md">10 screenshots</a> ·
   <a href="#ai-and-coding-tools">AI &amp; coding</a> ·
   <a href="PRIVACY.md">Privacy</a> ·
   <a href="#build-and-test">Build from source</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/01-your-disks-dark.png">
-  <img src="img/screenshots-v2/01-your-disks-light.png" alt="Overview shows 17.1 GiB free on Macintosh HD, a growing Footage folder on Studio drive and two disconnected drives." width="872">
-</picture>
+<a href="docs/screenshots.md#1-start-with-the-drive-that-needs-attention"><img src="img/screenshots-v2/01-your-disks-light.png" width="872" alt="Overview shows the low-space warning for Macintosh HD, growth on Studio drive and two disconnected drives."></a>
 
-DiskBop puts free space in your menu bar. When a disk starts filling up, open
-it to see which folders grew, inspect individual files and move the ones you
-choose to the Trash. Everything runs locally on your Mac.
+DiskBop puts free space in your menu bar. When a disk starts filling up,
+open it to see which folders grew, inspect individual files and decide what
+to move to the Trash. Everything runs locally on your Mac.
 
 ## Get DiskBop
 
@@ -31,108 +28,69 @@ to Applications. The ZIP contains the same app.
 
 ## Watch a drive without scanning it
 
-<table>
-  <tr>
-    <td width="60%" valign="middle">
-      <p>In <strong>Overview</strong>, choose <strong>Watch free space</strong>.
-      DiskBop checks capacity without opening your files or asking for folder access.
-      The menu shows when it last checked.</p>
-      <p>Turn on alerts for low space or rapid growth. With enough history, DiskBop
-      estimates how long the remaining space might last at the current rate.</p>
-      <p>Eject a drive from the menu. Its last reading stays in your disk library.
-      Read-only installer images disappear when you eject them.</p>
-    </td>
-    <td align="center">
-      <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/17-menu-weather-dark.png">
-  <img src="img/screenshots-v2/17-menu-weather-light.png" alt="Menu bar showing the last capacity check, a growth forecast and an eject button." width="284">
-</picture>
-    </td>
-  </tr>
-</table>
+Choose **Watch free space** on Overview. DiskBop checks capacity without
+opening your files or asking for folder access. The [menu bar](docs/screenshots.md#2-watch-free-space-from-the-menu-bar)
+shows the last check and, once there’s enough history, an estimate of how
+long the remaining space might last.
+
+Set alerts for low space or rapid growth. Eject a removable drive from the
+menu and its last reading stays in **Disk library**. Read-only installer
+images disappear when you eject them.
 
 ## Find the files taking up space
 
-Select **Macintosh HD** or an external disk. Choose the disk itself or just
-one folder in the macOS picker. **Space** ranks the folders and shows the
-largest files inside each one. If macOS skips a protected folder, open
-[Scan details](docs/screenshots.md#disks-and-access) to see what’s missing.
+Select **Macintosh HD** or an external disk, then choose the disk or a folder
+in the macOS picker. **Space** ranks folders by size. If macOS skips a protected
+location, **Scan details** shows what’s missing.
 
-### Start with the map
+Open **Map** with **⌘2**. Larger rectangles take more space. Select a file
+to see its path, reveal it in Finder, add it to Review or move it to the Trash.
+Here, `Conference recording.mov` takes 2.4 GiB.
 
-Press **⌘2** to open **Map**. Bigger rectangles take more space. Here,
-`Conference recording.mov` takes 2.4 GiB. Select it to see its full path,
-show it in Finder, add it to a review or move it to the Trash. Open a folder
-to explore its contents.
+<a href="docs/screenshots.md#5-pick-a-file-on-the-map"><img src="img/screenshots-v2/40-map-selection-light.png" width="872" alt="The map highlights a 2.4 GiB recording and shows the path and three file actions."></a>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/40-map-selection-dark.png">
-  <img src="img/screenshots-v2/40-map-selection-light.png" alt="Storage map with Conference recording.mov selected and its Finder, review and Trash actions visible." width="872">
-</picture>
-
-### Find large files you haven’t changed lately
-
+Looking for [large, older files](docs/screenshots.md#6-find-large-files-by-age)?
 Open **Files** with **⌘3**. Set **Last changed** to **More than 1 year ago**
-and **File size** to **1 GiB** or larger. On this sample drive, five files
-match. The date tells you when each file was last modified. You may still
-open or use it regularly.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/03-filtered-dark.png">
-  <img src="img/screenshots-v2/03-filtered-light.png" alt="Five files match the size and date filters. Two selected items total 10.6 GiB." width="872">
-</picture>
+and **File size** to at least **1 GiB**. A file can be old and still be in use.
+The filter uses the date it was last modified.
 
 ## AI and coding tools
 
 Open **AI & coding** with **⌘8** to see how much space Codex, Claude Code,
-Cursor, GitHub Copilot, Gemini CLI, Ollama and other tools use. Switch between
-tools and data types, or search across **All files**. DiskBop recognizes
-paths in your scan, including hidden folders. It doesn’t read your prompts.
+Cursor, GitHub Copilot, Gemini CLI, Ollama and other tools use. DiskBop
+recognizes paths in your scan, including hidden folders. It doesn’t read
+your prompts.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/32-ai-coding-dark.png">
-  <img src="img/screenshots-v2/32-ai-coding-light.png" alt="AI and coding storage by tool. Codex uses 12.2 GiB, with worktrees, sessions, caches and logs listed separately." width="872">
-</picture>
+<a href="docs/screenshots.md#7-separate-caches-from-project-work"><img src="img/screenshots-v2/32-ai-coding-light.png" width="872" alt="Coding tool storage broken down by tool, with Codex workspaces, sessions, caches and logs shown separately."></a>
 
-Of the 12.2 GiB used by Codex here, 7.5 GiB is in worktrees. Those can contain
-uncommitted code. The [bulk review](docs/screenshots.md#ai-and-coding) offers
-only eligible older caches and logs, with nothing preselected. Quit the tool
-before removing files it may still be using.
+In this example, 7.5 GiB of Codex’s 12.2 GiB is in worktrees and workspaces.
+They can contain uncommitted code. Bulk review offers only eligible older
+caches and logs, with nothing preselected. Quit the tool before removing files
+it may still be using.
 
 ## Review before moving
 
-<table>
-  <tr>
-    <td width="45%" valign="middle">
-      <p><strong>Add to Review</strong> collects items as you browse. The review
-      shows full paths and warns about hidden selections, libraries, folders and
-      cloud-only files. A direct <strong>Move to Trash…</strong> asks for confirmation.</p>
-      <p>Need to keep a file? <strong>Move to a disk…</strong> copies it to the
-      destination and verifies the copy before trying to put the original in
-      the Trash.</p>
-      <p>Files in the Trash still take space. Check the result in Finder before
-      emptying it.</p>
-    </td>
-    <td align="center">
-      <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/screenshots-v2/27-review-dark.png">
-  <img src="img/screenshots-v2/27-review-light.png" alt="Review for four items, including a folder, a Photos library and one item hidden by the current filters." width="480">
-</picture>
-    </td>
-  </tr>
-</table>
+[Add to Review](docs/screenshots.md#9-check-what-will-go-to-the-trash) collects items
+as you browse. You can check full paths and warnings about folders, libraries,
+cloud-only files and hidden selections. A direct **Move to Trash…** asks for
+confirmation.
+
+Need to keep a file? [Move to a disk…](docs/screenshots.md#10-keep-a-file-on-another-disk)
+copies it to another drive and verifies the copy before trying to move the
+original to the Trash. Files in the Trash still take space. Check the result
+in Finder before emptying it.
+
+[Take the 10-screenshot tour →](docs/screenshots.md)
 
 ## More ways to explore
 
 | You want to… | Open |
 | --- | --- |
-| Find what grew this week | [Changes](docs/screenshots.md#files-and-history) to compare saved readings and open the folders that grew. |
-| See what’s on a disconnected drive | [Disk library](docs/screenshots.md#disks-and-access) to check a last scan or open a saved map. |
-| Clear out old recordings | [Media](docs/screenshots.md#photos-and-video) to sort by size and find videos you haven’t opened in a year. |
-| Check whether two files have the same contents | [Duplicates](docs/screenshots.md#review-and-transfer) to compare eligible local files. **Compare** across disks uses name, size and date only. |
-| Unlock an encrypted disk | [Open Disk Utility](docs/screenshots.md#disks-and-access) to unlock it in macOS. DiskBop never asks for the password. |
-
-[Browse all 48 screens in light and dark mode →](docs/screenshots.md)
+| Find what grew this week | [Changes](docs/screenshots.md#3-see-what-grew) to compare saved readings and open the folders that grew. |
+| See what’s on a disconnected drive | **Disk library** to check a last scan or open a saved map. |
+| Clear out old recordings | **Media** to sort by size and find videos you haven’t opened in a year. |
+| Check whether two files have the same contents | [Duplicates](docs/screenshots.md#8-choose-which-copy-to-keep) to compare eligible local files. **Compare** across disks uses name, size and date only. |
+| Unlock an encrypted disk | **Open Disk Utility** to unlock it in macOS. DiskBop never asks for the password. |
 
 ## Privacy and performance
 

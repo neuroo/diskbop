@@ -120,7 +120,9 @@ final class Disk: Identifiable {
     @ObservationIgnored var pendingBatch: Set<String> = []
     @ObservationIgnored var lastSavedRevision: UInt64?
     @ObservationIgnored var agentIndexDate: Date?
-    @ObservationIgnored var scopeID = UUID()
+    /// Renewing access to the same folder can keep the index unchanged.
+    /// Views need the new grant to replace actions bound to the old one.
+    var scopeID = UUID()
     /// The index as it was loaded at launch, and when it was written.
     ///
     /// Kept only until the first reconciliation, which is what turns it into

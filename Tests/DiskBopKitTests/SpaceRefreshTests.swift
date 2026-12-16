@@ -170,7 +170,7 @@ struct SpaceRefreshTests {
         }
     }
 
-    @Test("New revisions supersede earlier reads and an old result cannot cross a filter or grant change")
+    @Test("New revisions supersede earlier reads and cannot bring back a removed file")
     func superseded() async throws {
         let page = Browser(entries: 220_000)
         defer { page.window.contentView = nil }
@@ -190,13 +190,45 @@ struct SpaceRefreshTests {
         let updated = try await page.ready()
         let head = try page.button(in: updated[1], row: 0)
         #expect(head.toolTip != file)
-        page.model.settings.showsHiddenFiles.toggle()
-        #expect(page.layout().isEmpty)
-        _ = try await page.ready()
+    }
+
+    @Test("Changing visibility or access immediately invalidates old actions and replaces both tables")
+    func changedAccess() async throws {
+        let page = Browser(entries: 220_000)
+        defer { page.window.contentView = nil }
+        let tree = try #require(page.disk.inventory)
+        let children = try #require(page.disk.childIndex)
+        let top = try #require(SpaceTrail.heaviest(under: 0, in: tree, children: children).items.first)
+        let hidden = tree.name(of: Int(top.node))
+        page.disk.inventory?.flags[Int(top.node)] |= Inventory.Flags.hidden.rawValue
+        page.model.settings.showsHiddenFiles = true
+        let original = try await page.ready()
+        let first = try page.button(in: original[1], row: 0)
+        try #require(first.toolTip == hidden)
+        let priorMenu = try #require(page.cell(in: original[1], row: 0)?.itemMenu)
+        try #require(priorMenu() != nil)
+
+        // SwiftUI can defer removing the old views until the next run loop.
+        // Check action validity synchronously and the actual rows once ready.
+        page.model.settings.showsHiddenFiles = false
+        #expect(priorMenu() == nil)
+        let filtered = try await page.ready()
+        #expect(filtered.allSatisfy { !original.contains($0) })
+        let visible = try page.button(in: filtered[1], row: 0)
+        #expect(visible.toolTip != hidden)
+        let filteredMenu = try #require(page.cell(in: filtered[1], row: 0)?.itemMenu)
+        try #require(filteredMenu() != nil)
+
+        // A new grant must invalidate actions even when the index is unchanged.
         page.disk.scopeID = UUID()
-        page.disk.inventory?.revision &+= 1
-        #expect(page.layout().isEmpty)
-        _ = try await page.ready()
+        #expect(filteredMenu() == nil)
+        let renewed = try await page.ready()
+        #expect(renewed.allSatisfy { !filtered.contains($0) })
+        let latest = try page.button(in: renewed[1], row: 0)
+        #expect(latest.toolTip == visible.toolTip)
+        #expect(priorMenu() == nil)
+        #expect(filteredMenu() == nil)
+        #expect(page.cell(in: renewed[1], row: 0)?.itemMenu?() != nil)
     }
 
     @Test("The current year and its checked file stay visible while the totals are recomputed")
